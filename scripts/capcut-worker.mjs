@@ -1,14 +1,49 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import capcut from './capcut.mjs';
 
 const WORKDIR = '/tmp/job';
+const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp']);
+
+function ensureEven(n, fallback) {
+  const v = Math.round(Number(n) || fallback);
+  return v > 16 ? (v % 2 === 0 ? v : v - 1) : fallback;
+}
+
+function autoCropMediaToCanvas(files, width, height) {
+  const w = ensureEven(width, 0);
+  const h = ensureEven(height, 0);
+  if (!w || !h) return files;
+
+  const outFiles = [];
+  for (let i = 0; i < files.length; i += 1) {
+    const src = files[i];
+    const ext = path.extname(src).toLowerCase();
+    if (!IMAGE_EXTS.has(ext)) {
+      outFiles.push(src);
+      continue;
+    }
+    const dst = path.join(WORKDIR, `cropped_${i}.jpg`);
+    const vf = `scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h}`;
+    const r = spawnSync('ffmpeg', ['-y', '-v', 'error', '-i', src, '-vf', vf, '-frames:v', '1', '-q:v', '2', dst], {
+      stdio: 'inherit',
+    });
+    if (r.status === 0 && fs.existsSync(dst) && fs.statSync(dst).size > 0) {
+      console.log(`[capcut-worker] Auto-cropped ${path.basename(src)} -> ${w}x${h}`);
+      outFiles.push(dst);
+    } else {
+      console.log(`[capcut-worker] Auto-crop skipped for ${path.basename(src)}, using original`);
+      outFiles.push(src);
+    }
+  }
+  return outFiles;
+}
 
 async function resolveSession(needSession, cfgUid) {
   const envSession = (process.env.CAPCUT_SESSION || '').trim();
   if (envSession) {
     try {
-      // Validate directly against edit-api-sg (works from US GitHub runners without hitting US-routed www.capcut.com)
       const ws = await capcut.getWorkspace(envSession);
       const resolvedUid = cfgUid || ws.raw?.owner_id || ws.raw?.creator_id || ws.workspaceId;
       console.log(`[capcut-worker] Using secret SG session (workspaceId=${ws.workspaceId}, uid=${resolvedUid})`);
@@ -59,7 +94,7 @@ async function main() {
         return na - nb;
       });
   }
-  const absMedia = mediaFiles.map((f) => (path.isAbsolute(f) ? f : path.join(WORKDIR, f)));
+  let absMedia = mediaFiles.map((f) => (path.isAbsolute(f) ? f : path.join(WORKDIR, f)));
   if (!absMedia.length) throw new Error('Tidak ada file media untuk dirender');
   for (const f of absMedia) {
     if (!fs.existsSync(f)) throw new Error(`File media tidak ditemukan di runner: ${f}`);
@@ -68,6 +103,23 @@ async function main() {
   console.log(`[capcut-worker] templateId=${templateId} engine=${engine} mediaCount=${absMedia.length} out=${outputName}`);
 
   const { session, uid } = await resolveSession(engine === 'cloud', cfg.uid || null);
+
+  // Auto-crop photos to exact template canvas dimensions before upload/render
+  let targetW = Number(cfg.canvasWidth) || 0;
+  let targetH = Number(cfg.canvasHeight) || 0;
+  if ((!targetW || !targetH) && cfg.autoCrop !== false) {
+    try {
+      const parsed = await capcut.getTemplateDraft(templateId, { session });
+      targetW = Number(parsed.draft?.canvas_config?.width) || 0;
+      targetH = Number(parsed.draft?.canvas_config?.height) || 0;
+    } catch (e) {
+      console.log(`[capcut-worker] Could not inspect canvas before crop: ${e.message}`);
+    }
+  }
+  if (cfg.autoCrop !== false && targetW && targetH) {
+    absMedia = autoCropMediaToCanvas(absMedia, targetW, targetH);
+  }
+
   let meta = {};
 
   if (engine === 'cloud') {
@@ -96,6 +148,7 @@ async function main() {
       audioMuxed: res.audioMuxed,
       audioClips: res.audioClips,
       watermarkRemoved: res.watermarkRemoved,
+      autoCropped: Boolean(targetW && targetH),
       size: fs.statSync(outputPath).size,
       elapsedMs: Date.now() - startedAt,
     };
@@ -110,9 +163,10 @@ async function main() {
       engine: 'local',
       templateId: String(templateId),
       durationSec: res.durationSec,
-      canvas: res.canvas || null,
+      canvas: res.canvas || (targetW && targetH ? { width: targetW, height: targetH } : null),
       segmentCount: res.segmentCount,
       audioMuxed: Boolean(res.audioMuxed ?? true),
+      autoCropped: Boolean(targetW && targetH),
       size: fs.statSync(outputPath).size,
       elapsedMs: Date.now() - startedAt,
     };
