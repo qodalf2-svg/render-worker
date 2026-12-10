@@ -1,43 +1,153 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import capcut from './capcut.mjs';
 
 const WORKDIR = '/tmp/job';
 const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp']);
+const VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v']);
 
 function ensureEven(n, fallback) {
   const v = Math.round(Number(n) || fallback);
   return v > 16 ? (v % 2 === 0 ? v : v - 1) : fallback;
 }
 
-function autoCropMediaToCanvas(files, width, height) {
-  const w = ensureEven(width, 0);
-  const h = ensureEven(height, 0);
-  if (!w || !h) return files;
+function fitWithinMaxDim(w, h, maxSide = 1920) {
+  let nw = Number(w) || 0;
+  let nh = Number(h) || 0;
+  if (!nw || !nh) return { w: 0, h: 0 };
+  const scale = Math.min(1, maxSide / Math.max(nw, nh));
+  nw = ensureEven(nw * scale, 1080);
+  nh = ensureEven(nh * scale, 1920);
+  return { w: nw, h: nh };
+}
 
+function probeVideoSimple(file) {
+  try {
+    const out = execFileSync('ffprobe', [
+      '-v', 'error',
+      '-select_streams', 'v:0',
+      '-show_entries', 'stream=width,height:format=duration',
+      '-of', 'json',
+      file,
+    ], { encoding: 'utf8' });
+    const parsed = JSON.parse(out);
+    const width = Number(parsed.streams?.[0]?.width) || 0;
+    const height = Number(parsed.streams?.[0]?.height) || 0;
+    const duration = Number(parsed.format?.duration) || 0;
+    return { width, height, duration };
+  } catch {
+    return { width: 0, height: 0, duration: 0 };
+  }
+}
+
+function buildSlotSpecs(draft, entries, absMedia, fallbackW, fallbackH) {
+  const specs = new Map();
+  try {
+    const plan = capcut.planMediaSlots(draft, entries, absMedia);
+    const videoById = new Map((draft.materials?.videos ?? []).map((v) => [v.id, v]));
+    for (const { segment, media } of plan) {
+      const mat = videoById.get(segment.material_id);
+      let rawW = Number(mat?.width) || fallbackW;
+      let rawH = Number(mat?.height) || fallbackH;
+      const crop = mat?.crop;
+      if (crop && typeof crop === 'object') {
+        const cw = Math.abs((crop.lower_right_x ?? 1) - (crop.lower_left_x ?? 0));
+        const ch = Math.abs((crop.lower_left_y ?? 1) - (crop.upper_left_y ?? 0));
+        if (cw > 0.05 && cw <= 1.001 && ch > 0.05 && ch <= 1.001) {
+          rawW *= cw;
+          rawH *= ch;
+        }
+      }
+      const { w, h } = fitWithinMaxDim(rawW, rawH, 1920);
+      const neededSec = Math.max(
+        0,
+        ((segment.source_timerange?.duration ?? segment.target_timerange?.duration ?? 0) / 1e6),
+      );
+      const prev = specs.get(media);
+      if (!prev) {
+        specs.set(media, { w: w || fallbackW, h: h || fallbackH, maxNeededSec: neededSec });
+      } else {
+        prev.maxNeededSec = Math.max(prev.maxNeededSec, neededSec);
+      }
+    }
+  } catch (e) {
+    console.log(`[capcut-worker] Slot spec inspect skipped: ${e.message}`);
+  }
+  return specs;
+}
+
+function autoCropMediaForSlots(files, slotSpecs, fallbackW, fallbackH) {
+  const fbW = ensureEven(fallbackW, 0);
+  const fbH = ensureEven(fallbackH, 0);
   const outFiles = [];
+  let croppedAny = false;
+
   for (let i = 0; i < files.length; i += 1) {
     const src = files[i];
     const ext = path.extname(src).toLowerCase();
-    if (!IMAGE_EXTS.has(ext)) {
+    const spec = slotSpecs.get(src) || { w: fbW, h: fbH, maxNeededSec: 0 };
+    const w = ensureEven(spec.w || fbW, 0);
+    const h = ensureEven(spec.h || fbH, 0);
+
+    if (!w || !h) {
       outFiles.push(src);
       continue;
     }
-    const dst = path.join(WORKDIR, `cropped_${i}.jpg`);
-    const vf = `scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h}`;
-    const r = spawnSync('ffmpeg', ['-y', '-v', 'error', '-i', src, '-vf', vf, '-frames:v', '1', '-q:v', '2', dst], {
-      stdio: 'inherit',
-    });
-    if (r.status === 0 && fs.existsSync(dst) && fs.statSync(dst).size > 0) {
-      console.log(`[capcut-worker] Auto-cropped ${path.basename(src)} -> ${w}x${h}`);
-      outFiles.push(dst);
-    } else {
-      console.log(`[capcut-worker] Auto-crop skipped for ${path.basename(src)}, using original`);
-      outFiles.push(src);
+
+    if (IMAGE_EXTS.has(ext)) {
+      const dst = path.join(WORKDIR, `cropped_${i}.jpg`);
+      // Portrait-safe crop: center horizontally, slightly upper-center vertically (0.35) to preserve faces
+      const vf = `scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h}:(iw-ow)/2:(ih-oh)*0.35,setsar=1`;
+      const r = spawnSync('ffmpeg', ['-y', '-v', 'error', '-i', src, '-vf', vf, '-frames:v', '1', '-q:v', '2', dst], {
+        stdio: 'inherit',
+      });
+      if (r.status === 0 && fs.existsSync(dst) && fs.statSync(dst).size > 0) {
+        console.log(`[capcut-worker] Auto-cropped image ${path.basename(src)} -> ${w}x${h}`);
+        outFiles.push(dst);
+        croppedAny = true;
+      } else {
+        console.log(`[capcut-worker] Auto-crop skipped for ${path.basename(src)}, using original`);
+        outFiles.push(src);
+      }
+      continue;
     }
+
+    if (VIDEO_EXTS.has(ext)) {
+      const info = probeVideoSimple(src);
+      const srcRatio = (info.width && info.height) ? info.width / info.height : 0;
+      const dstRatio = w / h;
+      const ratioMismatch = srcRatio > 0 && Math.abs(srcRatio - dstRatio) / dstRatio > 0.03;
+      const tooShort = spec.maxNeededSec > 0 && info.duration > 0 && info.duration + 0.1 < spec.maxNeededSec;
+
+      if (!ratioMismatch && !tooShort) {
+        outFiles.push(src);
+        continue;
+      }
+
+      const dst = path.join(WORKDIR, `cropped_${i}.mp4`);
+      const ffArgs = ['-y', '-v', 'error'];
+      if (tooShort) ffArgs.push('-stream_loop', '-1');
+      ffArgs.push('-i', src);
+      if (tooShort) ffArgs.push('-t', (spec.maxNeededSec + 0.5).toFixed(3));
+      const vf = `scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h}:(iw-ow)/2:(ih-oh)*0.35,setsar=1`;
+      ffArgs.push('-vf', vf, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', dst);
+      const r = spawnSync('ffmpeg', ffArgs, { stdio: 'inherit' });
+      if (r.status === 0 && fs.existsSync(dst) && fs.statSync(dst).size > 0) {
+        console.log(`[capcut-worker] Auto-fitted video ${path.basename(src)} -> ${w}x${h}${tooShort ? ` (looped to ${(spec.maxNeededSec + 0.5).toFixed(1)}s)` : ''}`);
+        outFiles.push(dst);
+        croppedAny = true;
+      } else {
+        console.log(`[capcut-worker] Video fit skipped for ${path.basename(src)}, using original`);
+        outFiles.push(src);
+      }
+      continue;
+    }
+
+    outFiles.push(src);
   }
-  return outFiles;
+
+  return { files: outFiles, croppedAny };
 }
 
 async function resolveSession(needSession, cfgUid) {
@@ -104,20 +214,24 @@ async function main() {
 
   const { session, uid } = await resolveSession(engine === 'cloud', cfg.uid || null);
 
-  // Auto-crop photos to exact template canvas dimensions before upload/render
   let targetW = Number(cfg.canvasWidth) || 0;
   let targetH = Number(cfg.canvasHeight) || 0;
-  if ((!targetW || !targetH) && cfg.autoCrop !== false) {
+  let autoCropped = false;
+
+  if (cfg.autoCrop !== false) {
+    let slotSpecs = new Map();
     try {
       const parsed = await capcut.getTemplateDraft(templateId, { session });
-      targetW = Number(parsed.draft?.canvas_config?.width) || 0;
-      targetH = Number(parsed.draft?.canvas_config?.height) || 0;
+      const entries = capcut.unzip(parsed.zip);
+      if (!targetW) targetW = Number(parsed.draft?.canvas_config?.width) || 0;
+      if (!targetH) targetH = Number(parsed.draft?.canvas_config?.height) || 0;
+      slotSpecs = buildSlotSpecs(parsed.draft, entries, absMedia, targetW, targetH);
     } catch (e) {
-      console.log(`[capcut-worker] Could not inspect canvas before crop: ${e.message}`);
+      console.log(`[capcut-worker] Could not inspect draft before crop: ${e.message}`);
     }
-  }
-  if (cfg.autoCrop !== false && targetW && targetH) {
-    absMedia = autoCropMediaToCanvas(absMedia, targetW, targetH);
+    const fitted = autoCropMediaForSlots(absMedia, slotSpecs, targetW, targetH);
+    absMedia = fitted.files;
+    autoCropped = fitted.croppedAny;
   }
 
   let meta = {};
@@ -148,7 +262,7 @@ async function main() {
       audioMuxed: res.audioMuxed,
       audioClips: res.audioClips,
       watermarkRemoved: res.watermarkRemoved,
-      autoCropped: Boolean(targetW && targetH),
+      autoCropped,
       size: fs.statSync(outputPath).size,
       elapsedMs: Date.now() - startedAt,
     };
@@ -166,7 +280,7 @@ async function main() {
       canvas: res.canvas || (targetW && targetH ? { width: targetW, height: targetH } : null),
       segmentCount: res.segmentCount,
       audioMuxed: Boolean(res.audioMuxed ?? true),
-      autoCropped: Boolean(targetW && targetH),
+      autoCropped,
       size: fs.statSync(outputPath).size,
       elapsedMs: Date.now() - startedAt,
     };
