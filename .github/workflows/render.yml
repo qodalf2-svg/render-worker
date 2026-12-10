@@ -1,0 +1,157 @@
+name: Render Worker
+run-name: "render-${{ inputs.job_id }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Unique job ID"
+        required: true
+        type: string
+      mode:
+        description: "Render mode: ffmpeg | exec | remotion"
+        required: true
+        default: "ffmpeg"
+        type: string
+      payload_b64:
+        description: "Base64-encoded payload (JSON args for ffmpeg/remotion, shell script for exec)"
+        required: true
+        type: string
+      output_name:
+        description: "Expected output filename inside /tmp/job (optional for exec)"
+        required: false
+        default: "output.mp4"
+        type: string
+      has_inputs:
+        description: "Whether input files were uploaded to release job-<job_id>"
+        required: false
+        default: "false"
+        type: string
+      node_version:
+        description: "Node version for remotion mode"
+        required: false
+        default: "20"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check runner specs & prepare workspace
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_ID: ${{ inputs.job_id }}
+          HAS_INPUTS: ${{ inputs.has_inputs }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/job
+          echo "=== Runner Specs ===" | tee /tmp/job.log
+          echo "CPU: $(nproc) cores | RAM: $(free -h | awk '/Mem:/{print $2}') | Disk: $(df -h /tmp | awk 'NR==2{print $4}') free" | tee -a /tmp/job.log
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -version | head -n 1 | tee -a /tmp/job.log
+
+          if [ "$HAS_INPUTS" = "true" ]; then
+            echo "=== Downloading inputs from release job-${JOB_ID} ===" | tee -a /tmp/job.log
+            gh release download "job-${JOB_ID}" -R "${GITHUB_REPOSITORY}" -D /tmp/job 2>&1 | tee -a /tmp/job.log
+            if [ -f /tmp/job/bundle.tar.gz ]; then
+              echo "=== Extracting bundle.tar.gz ===" | tee -a /tmp/job.log
+              tar -xzf /tmp/job/bundle.tar.gz -C /tmp/job
+            fi
+            ls -lh /tmp/job | tee -a /tmp/job.log
+          fi
+
+      - name: Setup Node.js (Remotion mode)
+        if: inputs.mode == 'remotion'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version || '20' }}
+
+      - name: Execute render job
+        id: render
+        env:
+          JOB_MODE: ${{ inputs.mode }}
+          PAYLOAD_B64: ${{ inputs.payload_b64 }}
+          OUTPUT_NAME: ${{ inputs.output_name }}
+        run: |
+          set -uo pipefail
+          cd /tmp/job
+          echo "=== Running mode: ${JOB_MODE} ===" | tee -a /tmp/job.log
+
+          if [ "$JOB_MODE" = "ffmpeg" ]; then
+            node -e '
+              const { spawnSync } = require("child_process");
+              const args = JSON.parse(Buffer.from(process.env.PAYLOAD_B64, "base64").toString("utf8"));
+              if (!Array.isArray(args)) throw new Error("ffmpeg payload must be JSON array");
+              console.log("ffmpeg", args.join(" "));
+              const r = spawnSync("ffmpeg", args, { cwd: "/tmp/job", stdio: "inherit" });
+              process.exit(r.status ?? 1);
+            ' 2>&1 | tee -a /tmp/job.log
+            EXIT_CODE=${PIPESTATUS[0]}
+          elif [ "$JOB_MODE" = "exec" ]; then
+            echo "$PAYLOAD_B64" | base64 -d > /tmp/run_job.sh
+            chmod +x /tmp/run_job.sh
+            bash /tmp/run_job.sh 2>&1 | tee -a /tmp/job.log
+            EXIT_CODE=${PIPESTATUS[0]}
+          elif [ "$JOB_MODE" = "remotion" ]; then
+            node -e '
+              const fs = require("fs");
+              const { spawnSync } = require("child_process");
+              const cfg = JSON.parse(Buffer.from(process.env.PAYLOAD_B64, "base64").toString("utf8"));
+              const workdir = cfg.subdir ? `/tmp/job/${cfg.subdir}` : "/tmp/job";
+              if (fs.existsSync(`${workdir}/package.json`) && !fs.existsSync(`${workdir}/node_modules`)) {
+                const installCmd = fs.existsSync(`${workdir}/package-lock.json`) ? ["ci"] : ["install", "--no-audit", "--no-fund"];
+                console.log("Running npm", installCmd.join(" "));
+                const ins = spawnSync("npm", installCmd, { cwd: workdir, stdio: "inherit" });
+                if (ins.status !== 0) process.exit(ins.status ?? 1);
+              }
+              if (cfg.command) {
+                const r = spawnSync("bash", ["-lc", cfg.command], { cwd: workdir, stdio: "inherit" });
+                process.exit(r.status ?? 1);
+              }
+              const outFile = `/tmp/job/${process.env.OUTPUT_NAME || cfg.output || "output.mp4"}`;
+              const args = ["remotion", "render"];
+              if (cfg.entry) args.push(cfg.entry);
+              if (cfg.composition) args.push(cfg.composition);
+              args.push(outFile);
+              if (cfg.props) args.push("--props", typeof cfg.props === "string" ? cfg.props : JSON.stringify(cfg.props));
+              if (Array.isArray(cfg.extraArgs)) args.push(...cfg.extraArgs);
+              console.log("npx", args.join(" "));
+              const r = spawnSync("npx", args, { cwd: workdir, stdio: "inherit" });
+              process.exit(r.status ?? 1);
+            ' 2>&1 | tee -a /tmp/job.log
+            EXIT_CODE=${PIPESTATUS[0]}
+          else
+            echo "Unknown mode: ${JOB_MODE}" | tee -a /tmp/job.log
+            EXIT_CODE=2
+          fi
+
+          echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+          exit "$EXIT_CODE"
+
+      - name: Upload output & logs to release
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_ID: ${{ inputs.job_id }}
+          OUTPUT_NAME: ${{ inputs.output_name }}
+        run: |
+          set -euo pipefail
+          TAG="job-${JOB_ID}"
+          if ! gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "${GITHUB_REPOSITORY}" --prerelease --title "$TAG" --notes "Render job ${JOB_ID}"
+          fi
+          if [ -f /tmp/job.log ]; then
+            gh release upload "$TAG" /tmp/job.log -R "${GITHUB_REPOSITORY}" --clobber
+          fi
+          if [ -n "$OUTPUT_NAME" ] && [ -f "/tmp/job/${OUTPUT_NAME}" ]; then
+            OUT_BASE="$(basename "$OUTPUT_NAME")"
+            cp "/tmp/job/${OUTPUT_NAME}" "/tmp/out__${OUT_BASE}"
+            ls -lh "/tmp/out__${OUT_BASE}"
+            gh release upload "$TAG" "/tmp/out__${OUT_BASE}" -R "${GITHUB_REPOSITORY}" --clobber
+          fi
