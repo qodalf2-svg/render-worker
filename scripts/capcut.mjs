@@ -746,19 +746,31 @@ export async function renderTemplate(templateId, mediaFiles, options = {}) {
   });
 
   const audioInputs = [];
+  const localSpeedsById = new Map((materials.speeds ?? []).map((s) => [s.id, s]));
+  const localFadesById = new Map((materials.audio_fades ?? []).map((f) => [f.id, f]));
   updatedDraft.tracks
-    .filter((t) => t.type === 'audio')
+    .filter((t) => t.type === 'audio' && Number(t.attribute) !== 1)
     .forEach((track) => {
       for (const segment of track.segments ?? []) {
         const material = audioById.get(segment.material_id);
         if (!material) continue;
+        const vol = Number(segment.volume ?? material.volume ?? 1);
+        if (!Number.isFinite(vol) || vol <= 0) continue;
         const file = audioByPath.get(material.path) ?? audioByPath.get(String(material.path).replace(/^\//, ''));
         if (!file) continue;
+        const speedRef = (segment.extra_material_refs ?? []).map((id) => localSpeedsById.get(id)).find(Boolean);
+        const speed = Number(speedRef?.speed ?? segment.speed ?? 1) || 1;
+        const fadeRef = (segment.extra_material_refs ?? []).map((id) => localFadesById.get(id)).find(Boolean);
         audioInputs.push({
           file,
           startUs: segment.target_timerange?.start ?? 0,
           durationUs: segment.target_timerange?.duration ?? material.duration ?? totalUs,
-          volume: segment.volume ?? material.volume ?? 1,
+          srcStartUs: segment.source_timerange?.start ?? 0,
+          srcDurationUs: segment.source_timerange?.duration ?? 0,
+          speed,
+          fadeInUs: fadeRef?.fade_in_duration ?? 0,
+          fadeOutUs: fadeRef?.fade_out_duration ?? 0,
+          volume: vol,
         });
       }
     });
@@ -773,8 +785,8 @@ export async function renderTemplate(templateId, mediaFiles, options = {}) {
       : targetSec * speed;
     let chain = `[${index}:v]trim=start=${srcStart.toFixed(3)}:duration=${srcSec.toFixed(3)},setpts=PTS-STARTPTS,settb=1/30`;
     if (Math.abs(speed - 1) > 0.001) chain += `,setpts=PTS/${speed}`;
-    chain += `,scale=${canvas.width}:${canvas.height}:force_original_aspect_ratio=decrease,` +
-      `pad=${canvas.width}:${canvas.height}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
+    chain += `,scale=${canvas.width}:${canvas.height}:force_original_aspect_ratio=increase,` +
+      `crop=${canvas.width}:${canvas.height}:(iw-ow)/2:(ih-oh)*0.35,setsar=1`;
     const refs = segment.extra_material_refs ?? [];
     for (const refId of refs) {
       const colorEffect = effectById.get(refId);
@@ -864,16 +876,39 @@ export async function renderTemplate(templateId, mediaFiles, options = {}) {
   const audioFilters = [];
   audioInputs.forEach((audio, index) => {
     const inputIndex = segments.length + index;
-    const startMs = Math.round(audio.startUs / 1000);
-    const durSec = audio.durationUs / 1e6;
-    audioFilters.push(
-      `[${inputIndex}:a]atrim=duration=${durSec.toFixed(3)},asetpts=PTS-STARTPTS,` +
-      `volume=${Number(audio.volume).toFixed(2)},adelay=${startMs}:all=1[a${index}]`,
-    );
+    const startMs = Math.max(0, Math.round(audio.startUs / 1000));
+    const targetDurSec = Math.max(0, audio.durationUs / 1e6);
+    const srcStartSec = Math.max(0, (audio.srcStartUs || 0) / 1e6);
+    const speed = Number(audio.speed) > 0 ? Number(audio.speed) : 1;
+    const srcDurSec = audio.srcDurationUs > 0 ? audio.srcDurationUs / 1e6 : targetDurSec * speed;
+    const chain = [];
+    if (srcStartSec > 0 || srcDurSec > 0) {
+      const parts = [];
+      if (srcStartSec > 0) parts.push(`start=${srcStartSec.toFixed(6)}`);
+      if (srcDurSec > 0) parts.push(`duration=${srcDurSec.toFixed(6)}`);
+      chain.push(`atrim=${parts.join(':')}`, 'asetpts=PTS-STARTPTS');
+    }
+    if (Math.abs(speed - 1) > 0.001) {
+      let rem = speed;
+      while (rem > 2.0) { chain.push('atempo=2.0'); rem /= 2.0; }
+      while (rem < 0.5) { chain.push('atempo=0.5'); rem /= 0.5; }
+      if (Math.abs(rem - 1) > 0.001) chain.push(`atempo=${rem.toFixed(4)}`);
+    }
+    if (targetDurSec > 0) chain.push(`atrim=duration=${targetDurSec.toFixed(6)}`, 'asetpts=PTS-STARTPTS');
+    const fadeInSec = Math.max(0, (audio.fadeInUs || 0) / 1e6);
+    const fadeOutSec = Math.max(0, (audio.fadeOutUs || 0) / 1e6);
+    if (fadeInSec > 0.005) chain.push(`afade=t=in:st=0:d=${Math.min(fadeInSec, targetDurSec || fadeInSec).toFixed(4)}`);
+    if (fadeOutSec > 0.005 && targetDurSec > 0) {
+      const dOut = Math.min(fadeOutSec, targetDurSec);
+      chain.push(`afade=t=out:st=${Math.max(0, targetDurSec - dOut).toFixed(4)}:d=${dOut.toFixed(4)}`);
+    }
+    if (Math.abs(audio.volume - 1) > 0.001) chain.push(`volume=${Number(audio.volume).toFixed(4)}`);
+    if (startMs > 0) chain.push(`adelay=${startMs}:all=1`);
+    audioFilters.push(`[${inputIndex}:a]${chain.length ? chain.join(',') : 'anull'}[a${index}]`);
   });
   if (audioInputs.length > 0) {
     const labels = audioInputs.map((_, i) => `[a${i}]`).join('');
-    audioFilters.push(`${labels}amix=inputs=${audioInputs.length}:normalize=0,apad,atrim=duration=${totalSec.toFixed(3)}[aout]`);
+    audioFilters.push(`${labels}amix=inputs=${audioInputs.length}:duration=longest:normalize=0,alimiter=limit=0.95,apad,atrim=duration=${totalSec.toFixed(4)}[aout]`);
   }
 
   args.push('-filter_complex', [...filters, ...audioFilters].join(';'), '-map', '[vout]');
@@ -991,10 +1026,10 @@ export async function getWorkspace(session) {
 
 function probeMedia(file) {
   const ext = path.extname(file).toLowerCase();
-  const image = ['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(ext);
+  const image = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp'].includes(ext);
   let width = 0;
   let height = 0;
-  let durationUs = 0;
+  let durationUs = image ? 10800000000 : 0;
   try {
     const out = execFileSync('ffprobe', [
       '-v', 'error', '-select_streams', 'v:0',
@@ -1004,8 +1039,10 @@ function probeMedia(file) {
     const probe = JSON.parse(out);
     width = probe.streams?.[0]?.width ?? 0;
     height = probe.streams?.[0]?.height ?? 0;
-    const duration = Number(probe.format?.duration);
-    if (Number.isFinite(duration)) durationUs = Math.round(duration * 1e6);
+    if (!image) {
+      const duration = Number(probe.format?.duration);
+      if (Number.isFinite(duration) && duration > 0) durationUs = Math.round(duration * 1e6);
+    }
   } catch {}
   return { image, width, height, durationUs, size: fs.statSync(file).size };
 }
@@ -1104,7 +1141,7 @@ export async function uploadAsset(file, { session, workspaceId, fileType, vodTyp
     size: buffer.length,
     width: vm.Width ?? im.Width ?? media.width,
     height: vm.Height ?? im.Height ?? media.height,
-    duration: type === 'image' ? 0 : Math.max(1, Math.round(vm.Duration ?? media.duration ?? 0)),
+    duration: type === 'image' ? 0 : Math.max(1, Math.round(vm.Duration ?? (media.durationUs / 1e6) ?? 0)),
     bitrate: vm.Bitrate ?? 0,
     format: vm.Format ?? type,
     uri: vm.Uri ?? im.Uri ?? result.Uri,
@@ -1378,22 +1415,51 @@ function templateAudioFiles(draft, entries) {
   return files;
 }
 
+function buildAtempoChain(speed) {
+  const s = Number(speed);
+  if (!Number.isFinite(s) || s <= 0 || Math.abs(s - 1) <= 0.001) return [];
+  const out = [];
+  let rem = Math.min(16, Math.max(0.125, s));
+  while (rem > 2.0) { out.push('atempo=2.0'); rem /= 2.0; }
+  while (rem < 0.5) { out.push('atempo=0.5'); rem /= 0.5; }
+  if (Math.abs(rem - 1) > 0.001) out.push(`atempo=${rem.toFixed(4)}`);
+  return out;
+}
+
 async function postProcessCloud(videoFile, draft, entries, output, workDir, options = {}) {
   const fileById = options.needAudio === false ? new Map() : templateAudioFiles(draft, entries);
+  const speedsById = new Map((draft.materials?.speeds ?? []).map((item) => [item.id, item]));
+  const fadesById = new Map((draft.materials?.audio_fades ?? []).map((item) => [item.id, item]));
   const clips = [];
   for (const track of draft.tracks ?? []) {
     if (track.type !== 'audio') continue;
+    if (Number(track.attribute) === 1) continue;
     for (const segment of track.segments ?? []) {
       const entry = fileById.get(segment.material_id);
       if (!entry || !segment.target_timerange) continue;
+      const volume = Number(segment.volume ?? 1);
+      if (!Number.isFinite(volume) || volume <= 0) continue;
       const file = path.join(workDir, `audio-${clips.length}${path.extname(entry.name) || '.m4a'}`);
       fs.writeFileSync(file, entry.data);
-      const material = (draft.materials?.audios ?? []).find((item) => item.id === segment.material_id);
-      const speed = Number(draft.materials?.speeds?.find((item) => item.id === segment.speed)?.speed ?? 1) || 1;
+      const refs = Array.isArray(segment.extra_material_refs) ? segment.extra_material_refs : [];
+      const speedRef = refs.map((id) => speedsById.get(id)).find(Boolean)
+        ?? speedsById.get(segment.speed);
+      const speed = Number(speedRef?.speed ?? (typeof segment.speed === 'number' ? segment.speed : 1)) || 1;
+      const fadeRef = refs.map((id) => fadesById.get(id)).find(Boolean);
+      const targetDurSec = Math.max(0, (segment.target_timerange.duration ?? 0) / 1e6);
+      const srcStartSec = Math.max(0, (segment.source_timerange?.start ?? 0) / 1e6);
+      const srcDurSec = segment.source_timerange?.duration
+        ? Math.max(0, segment.source_timerange.duration / 1e6)
+        : (targetDurSec > 0 ? targetDurSec * speed : 0);
       clips.push({
         file,
         startMs: Math.max(0, Math.round((segment.target_timerange.start ?? 0) / 1000)),
-        volume: Number(segment.volume ?? 1),
+        targetDurSec,
+        srcStartSec,
+        srcDurSec,
+        fadeInSec: Math.max(0, (fadeRef?.fade_in_duration ?? 0) / 1e6),
+        fadeOutSec: Math.max(0, (fadeRef?.fade_out_duration ?? 0) / 1e6),
+        volume,
         speed,
       });
     }
@@ -1402,25 +1468,67 @@ async function postProcessCloud(videoFile, draft, entries, output, workDir, opti
     ? `delogo=x=${Math.round(options.width * 0.822)}:y=${Math.round(options.height * 0.0688)}:w=${Math.round(options.width * 0.1667)}:h=${Math.round(options.height * 0.0359)}`
     : null;
   if (clips.length === 0 && !videoFilter) return { muxed: false, clips: 0, cleaned: false };
+
+  const probed = probeMedia(videoFile);
+  const videoDurSec = probed.durationUs > 0
+    ? probed.durationUs / 1e6
+    : (Number(options.durationUs) > 0 ? Number(options.durationUs) / 1e6 : 0);
+
   const args = ['-i', videoFile];
   for (const clip of clips) args.push('-i', clip.file);
   const filters = [];
   const labels = [];
+  if (options.mixOriginalAudio && clips.length > 0) {
+    filters.push('[0:a]anull[aorig]');
+    labels.push('[aorig]');
+  }
   clips.forEach((clip, index) => {
     const chain = [];
-    if (clip.speed !== 1) chain.push(`atempo=${Math.min(2, Math.max(0.5, clip.speed)).toFixed(3)}`);
+    if (clip.srcStartSec > 0 || clip.srcDurSec > 0) {
+      const trimParts = [];
+      if (clip.srcStartSec > 0) trimParts.push(`start=${clip.srcStartSec.toFixed(6)}`);
+      if (clip.srcDurSec > 0) trimParts.push(`duration=${clip.srcDurSec.toFixed(6)}`);
+      chain.push(`atrim=${trimParts.join(':')}`, 'asetpts=PTS-STARTPTS');
+    }
+    const tempoFilters = buildAtempoChain(clip.speed);
+    if (tempoFilters.length) chain.push(...tempoFilters);
+    if (clip.targetDurSec > 0) {
+      chain.push(`atrim=duration=${clip.targetDurSec.toFixed(6)}`, 'asetpts=PTS-STARTPTS');
+    }
+    if (clip.fadeInSec > 0.005) {
+      const dIn = clip.targetDurSec > 0 ? Math.min(clip.fadeInSec, clip.targetDurSec) : clip.fadeInSec;
+      chain.push(`afade=t=in:st=0:d=${dIn.toFixed(4)}`);
+    }
+    if (clip.fadeOutSec > 0.005 && clip.targetDurSec > 0) {
+      const dOut = Math.min(clip.fadeOutSec, clip.targetDurSec);
+      const stOut = Math.max(0, clip.targetDurSec - dOut);
+      chain.push(`afade=t=out:st=${stOut.toFixed(4)}:d=${dOut.toFixed(4)}`);
+    }
+    if (Number.isFinite(clip.volume) && Math.abs(clip.volume - 1) > 0.001) {
+      chain.push(`volume=${clip.volume.toFixed(4)}`);
+    }
     if (clip.startMs > 0) chain.push(`adelay=${clip.startMs}:all=1`);
-    if (Number.isFinite(clip.volume) && clip.volume !== 1) chain.push(`volume=${clip.volume}`);
     filters.push(`[${index + 1}:a]${chain.length ? chain.join(',') : 'anull'}[a${index}]`);
     labels.push(`[a${index}]`);
   });
-  if (clips.length > 0) filters.push(`${labels.join('')}amix=inputs=${clips.length}:duration=longest:normalize=0,alimiter=limit=0.95[aout]`);
+  if (clips.length > 0) {
+    const mixExpr = labels.length > 1
+      ? `${labels.join('')}amix=inputs=${labels.length}:duration=longest:normalize=0,alimiter=limit=0.95`
+      : `${labels[0]}alimiter=limit=0.95`;
+    const padTrim = videoDurSec > 0 ? `,apad,atrim=duration=${videoDurSec.toFixed(4)}` : '';
+    filters.push(`${mixExpr}${padTrim}[aout]`);
+  }
   if (videoFilter) filters.push(`[0:v]${videoFilter}[vout]`);
   args.push('-filter_complex', filters.join(';'));
   args.push('-map', videoFilter ? '[vout]' : '0:v:0');
   if (clips.length > 0) args.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '192k');
-  else args.push('-c:a', 'copy');
-  args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-shortest', output);
+  else args.push('-map', '0:a?', '-c:a', 'copy');
+  if (videoFilter) {
+    args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p');
+  } else {
+    args.push('-c:v', 'copy');
+  }
+  args.push('-movflags', '+faststart', output);
   await runFfmpeg(args);
   return { muxed: clips.length > 0, clips: clips.length, cleaned: Boolean(videoFilter) };
 }
@@ -1435,13 +1543,22 @@ export function planMediaSlots(draft, entries, mediaFiles) {
   const mainTrack = draft.tracks.find((t) => t.type === 'video' && (t.segments?.length ?? 0) > 0);
   if (!mainTrack) throw new CapcutError('Template tidak punya segmen video', { code: 'NO_VIDEO_SEGMENTS' });
   const videoById = new Map((draft.materials?.videos ?? []).map((v) => [v.id, v]));
+  const mutableList = Array.isArray(draft.mutable_config?.mutable_materials)
+    ? draft.mutable_config.mutable_materials
+    : [];
+  const mutableById = new Map(mutableList.filter((m) => m?.id).map((m) => [m.id, m]));
   const coverByMaterial = new Map();
+  const coverByPath = new Map();
   const zipPaths = new Set();
   const zipNames = new Set();
   for (const entry of entries ?? []) {
-    const match = /(?:^|\/)covers\/([^/]+)\.(?:jpe?g|png|webp)$/i.exec(entry.name);
-    if (match) coverByMaterial.set(match[1], entry);
     const clean = entry.name.replace(/^\/+/, '');
+    const isCover = /(?:^|\/)covers\/([^/]+)\.(?:jpe?g|png|webp)$/i.exec(clean);
+    if (isCover) {
+      coverByMaterial.set(isCover[1], entry);
+      coverByPath.set(clean, entry);
+      continue;
+    }
     zipPaths.add(clean);
     zipNames.add(path.basename(clean));
   }
@@ -1450,14 +1567,24 @@ export function planMediaSlots(draft, entries, mediaFiles) {
     if (track.type !== 'video') continue;
     for (const segment of track.segments ?? []) {
       const material = videoById.get(segment.material_id);
-      const wanted = String(material?.path ?? '').replace(/^\/+/, '');
-      const local = wanted.startsWith('/');
-      const packaged = zipPaths.has(wanted) || (wanted !== '' && zipNames.has(path.basename(wanted)));
-      if (!local && packaged) continue;
-      const cover = coverByMaterial.get(segment.material_id);
-      const key = cover
-        ? `cover:${crypto.createHash('md5').update(cover.data).digest('hex')}`
-        : `slot:${segment.material_id}`;
+      const rawPath = String(material?.path ?? '');
+      const local = rawPath.startsWith('/');
+      const wanted = rawPath.replace(/^\/+/, '');
+      const mut = mutableById.get(segment.material_id) || null;
+      const packaged = wanted !== '' && (zipPaths.has(wanted) || zipNames.has(path.basename(wanted)));
+      if (!mut && !local && packaged) continue;
+      const mutCoverPath = String(mut?.cover_path ?? '').replace(/^\/+/, '');
+      const cover = (mutCoverPath && coverByPath.get(mutCoverPath))
+        || coverByMaterial.get(segment.material_id)
+        || null;
+      let key;
+      if (mut?.relation_video_group) {
+        key = `rel:${mut.relation_video_group}`;
+      } else if (cover) {
+        key = `cover:${crypto.createHash('md5').update(cover.data).digest('hex')}`;
+      } else {
+        key = `slot:${segment.material_id}`;
+      }
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(segment);
     }
@@ -1471,7 +1598,7 @@ export function planMediaSlots(draft, entries, mediaFiles) {
   const plan = [];
   ordered.forEach((group, index) => {
     const media = mediaFiles[index % mediaFiles.length];
-    for (const segment of group.segments) plan.push({ segment, media });
+    for (const segment of group.segments) plan.push({ segment, media, groupIndex: index });
   });
   return plan;
 }
@@ -1555,32 +1682,50 @@ export async function renderCloudTemplate(templateId, mediaFiles, options = {}) 
     const md5 = crypto.createHash('md5').update(fs.readFileSync(media)).digest('hex');
     const asset = uploadedByMd5.get(md5);
     const material = videoById.get(segment.material_id);
-    const durationUs = segment.target_timerange?.duration ?? segment.source_timerange?.duration ?? asset.durationUs;
+    const origW = Number(material?.width) || 0;
+    const origH = Number(material?.height) || 0;
+    const targetDurUs = segment.target_timerange?.duration ?? segment.source_timerange?.duration ?? asset.durationUs;
+    const origSrcDurUs = segment.source_timerange?.duration || targetDurUs;
     if (material) {
       material.path = asset.path;
       material.md5 = asset.md5;
       material.size = asset.size;
       material.type = asset.type === 'image' ? 'photo' : 'video';
-      material.duration = asset.durationUs || durationUs;
+      material.duration = asset.type === 'image' ? 10800000000 : (asset.durationUs || origSrcDurUs);
       material.width = asset.width || material.width;
       material.height = asset.height || material.height;
+      material.crop = {
+        lower_left_x: 0,
+        lower_left_y: 1,
+        lower_right_x: 1,
+        lower_right_y: 1,
+        upper_left_x: 0,
+        upper_left_y: 0,
+        upper_right_x: 1,
+        upper_right_y: 0,
+      };
+      material.crop_ratio = 'free';
+      material.crop_scale = 1;
       material.extra_info = JSON.stringify({ md5: asset.md5, size: asset.size });
     }
-    segment.source_timerange = { start: 0, duration: durationUs };
+    const safeSourceDur = asset.type === 'video' && asset.durationUs > 0
+      ? Math.min(origSrcDurUs, asset.durationUs)
+      : origSrcDurUs;
+    segment.source_timerange = { start: 0, duration: safeSourceDur };
     if (options.fillFrame !== false && asset.type === 'image' && segment.clip?.scale) {
       const box = updated.canvas_config ?? { width: 1080, height: 1920 };
       const imageRatio = (material?.width || asset.width) / (material?.height || asset.height);
-      const canvasRatio = box.width / box.height;
+      const targetRatio = (origW > 0 && origH > 0) ? (origW / origH) : (box.width / box.height);
       const offset = segment.clip.transform ?? { x: 0, y: 0 };
-      if (imageRatio > 0 && canvasRatio > 0 && Math.abs(offset.x ?? 0) < 1e-6 && Math.abs(offset.y ?? 0) < 1e-6) {
-        const factor = Math.max(imageRatio / canvasRatio, canvasRatio / imageRatio);
-        if (factor > 1.0001) {
+      if (imageRatio > 0 && targetRatio > 0 && Math.abs(offset.x ?? 0) < 1e-6 && Math.abs(offset.y ?? 0) < 1e-6) {
+        const factor = Math.max(imageRatio / targetRatio, targetRatio / imageRatio);
+        if (factor > 1.01) {
           segment.clip.scale.x = Number((segment.clip.scale.x * factor).toFixed(4));
           segment.clip.scale.y = Number((segment.clip.scale.y * factor).toFixed(4));
         }
       }
     }
-    mapping.push({ segmentId: segment.id, media, assetId: asset.assetId, durationUs });
+    mapping.push({ segmentId: segment.id, media, assetId: asset.assetId, durationUs: targetDurUs });
   }
 
   if (options.keepTemplateAudio !== true) {
@@ -1702,9 +1847,14 @@ export async function renderCloudTemplate(templateId, mediaFiles, options = {}) 
   let audioMuxed = false;
   let audioClips = 0;
   let watermarkRemoved = false;
+  const videoMute = Boolean(updated.config?.video_mute);
+  const hasTemplateAudio = options.keepTemplateAudio !== true
+    && audioSource.tracks.some((t) => Number(t.attribute) !== 1 && (t.segments ?? []).length > 0);
   if (!decrypted) {
     const peak = await audioPeak(output);
-    const needAudio = options.muxAudio !== false && Number.isFinite(peak) && peak < -50;
+    const cloudHasAudio = Number.isFinite(peak) && peak >= -50;
+    const needAudio = options.muxAudio !== false && (hasTemplateAudio || !cloudHasAudio);
+    const mixOriginalAudio = cloudHasAudio && !videoMute && hasTemplateAudio;
     const removeWatermark = options.removeWatermark === true;
     if (needAudio || removeWatermark) {
       const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capcut-post-'));
@@ -1712,9 +1862,11 @@ export async function renderCloudTemplate(templateId, mediaFiles, options = {}) 
       try {
         const result = await postProcessCloud(output, audioSource, entries, merged, workDir, {
           needAudio,
+          mixOriginalAudio,
           removeWatermark,
           width: canvas.width,
           height: canvas.height,
+          durationUs: updated.duration,
         });
         if (fs.existsSync(merged) && fs.statSync(merged).size > 0) {
           fs.copyFileSync(merged, output);
