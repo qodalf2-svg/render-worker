@@ -1524,9 +1524,14 @@ async function postProcessCloud(videoFile, draft, entries, output, workDir, opti
   if (clips.length > 0) args.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '192k');
   else args.push('-map', '0:a?', '-c:a', 'copy');
   if (videoFilter) {
-    args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p');
+    args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-maxrate', '6M', '-bufsize', '12M', '-pix_fmt', 'yuv420p');
   } else {
-    args.push('-c:v', 'copy');
+    const rawBytes = fs.existsSync(videoFile) ? fs.statSync(videoFile).size : 0;
+    if (rawBytes > 14 * 1024 * 1024) {
+      args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-maxrate', '6M', '-bufsize', '12M', '-pix_fmt', 'yuv420p');
+    } else {
+      args.push('-c:v', 'copy');
+    }
   }
   args.push('-movflags', '+faststart', output);
   await runFfmpeg(args);
