@@ -120,7 +120,22 @@ async function resolvePresetInput(rawInput, presetFile = null) {
   if (presetFile) {
     const absFile = path.isAbsolute(presetFile) ? presetFile : path.join(WORKDIR, presetFile)
     if (!fs.existsSync(absFile)) throw new Error(`File XML preset tidak ditemukan: ${presetFile}`)
-    const xmlText = await fsp.readFile(absFile, 'utf8')
+    const rawBuf = await fsp.readFile(absFile)
+    if (!rawBuf.length) throw new Error('File XML preset kosong.')
+    if (rawBuf.length >= 4 && rawBuf[0] === 0x50 && rawBuf[1] === 0x4b && rawBuf[2] === 0x03 && rawBuf[3] === 0x04) {
+      throw new Error('File preset masih berupa arsip ZIP/AMPROJ biner, bukan XML.')
+    }
+    const sampleLen = Math.min(rawBuf.length, 2048)
+    for (let i = 0; i < sampleLen; i++) {
+      if (rawBuf[i] === 0x00) throw new Error('File preset berupa file biner, bukan XML Alight Motion.')
+    }
+    const xmlText = rawBuf.toString('utf8').replace(/^\uFEFF/, '').trimStart()
+    if (/^(?:<!doctype\s+html|<html[\s>])/i.test(xmlText)) {
+      throw new Error('File preset berisi halaman HTML, bukan XML Alight Motion.')
+    }
+    if (!/<scene[\s>]/i.test(xmlText)) {
+      throw new Error('File XML bukan preset Alight Motion yang valid (tag <scene> tidak ditemukan).')
+    }
     return { resolved: xmlText, matchedName: path.basename(presetFile) }
   }
 
@@ -512,37 +527,42 @@ async function runRender(cfg) {
       const buf = await fsp.readFile(norm.filePath)
       const mime = norm.mime || photo.mime || 'image/jpeg'
       const dataUrl = `data:${mime};base64,${buf.toString('base64')}`
+      const ext = mime.includes('png') ? 'png' : 'jpg'
+      const uploadFileName = `user_slot_${slotIdx}_${Date.now()}_${i}.${ext}`
 
-      console.log(`[AM] Apply photo ${i + 1}/${slotCount} (slot ${slotIdx}, id=${slotMeta?.id || '-'})`)
-      const applied = await page.evaluate(async ({ idx, slotId, url, mimeType }) => {
+      console.log(`[AM] Apply photo ${i + 1}/${slotCount} (slot ${slotIdx}, id=${slotMeta?.id || '-'}, file=${uploadFileName})`)
+      const applied = await page.evaluate(async ({ idx, slotId, url, mimeType, fileName }) => {
         const AM = window.AM
         const fn = typeof AM.applyMedia === 'function' ? AM.applyMedia.bind(AM) : (typeof AM.setMedia === 'function' ? AM.setMedia.bind(AM) : null)
         if (!fn) throw new Error('API applyMedia/setMedia tidak ditemukan.')
 
         const getSlot = () => {
           const list = AM.getMediaSlots?.() || []
-          return list.find((s) => s?.index === idx || (slotId && s?.id === slotId)) || list[idx] || null
+          return list.find((s) => s?.index === idx) || list[idx] || (slotId ? list.find((s) => s?.id === slotId) : null) || null
         }
-        const before = getSlot()
-        const isReplaced = (after) => {
+
+        const isGenuinelyReplaced = (after) => {
           if (!after) return false
-          if (before && after.name && before.name && after.name !== before.name) return true
-          if (before && after.previewUrl && after.previewUrl !== before.previewUrl) return true
-          if (before && after.sourceUrl && after.sourceUrl !== before.sourceUrl) return true
-          if (after.blob) return true
+          const name = String(after.name || '')
+          const source = String(after.sourceUrl || '')
+          const preview = String(after.previewUrl || '')
+          if (/^sample:/i.test(name)) return false
+          if (/\/samplemedia\//i.test(source) || /\/samplemedia\//i.test(preview)) return false
+          if (name === fileName) return true
+          if (source.startsWith('blob:') || preview.startsWith('blob:')) return true
           return false
         }
 
         const makeFile = async () => {
           const resp = await fetch(url)
           const blob = await resp.blob()
-          const ext = mimeType.includes('png') ? 'png' : 'jpg'
-          return new File([blob], `photo_${idx}.${ext}`, { type: mimeType || blob.type || 'image/jpeg' })
+          return new File([blob], fileName, { type: mimeType || blob.type || 'image/jpeg' })
         }
 
+        // Always pass a File with a non-sample filename: passing a dataUrl string makes
+        // AM.applyMedia reuse slot.name ("sample:alps1"), which Xr() always resolves back
+        // to /samplemedia/*.webp instead of the user's photo.
         const attempts = [
-          { label: 'idx+dataUrl', run: () => fn(idx, url) },
-          ...(slotId ? [{ label: 'id+dataUrl', run: () => fn(slotId, url) }] : []),
           { label: 'idx+File', run: async () => fn(idx, await makeFile()) },
           ...(slotId ? [{ label: 'id+File', run: async () => fn(slotId, await makeFile()) }] : [])
         ]
@@ -552,19 +572,33 @@ async function runRender(cfg) {
           try {
             lastRet = await a.run()
             const after = getSlot()
-            if (isReplaced(after)) {
-              return { ok: true, method: a.label, ret: lastRet, name: after?.name || '', source: String(after?.sourceUrl || '').slice(0, 60) }
+            if (isGenuinelyReplaced(after)) {
+              return {
+                ok: true,
+                method: a.label,
+                ret: lastRet,
+                name: after?.name || '',
+                source: String(after?.sourceUrl || '').slice(0, 80)
+              }
             }
           } catch (err) {
             lastRet = { error: String(err?.message || err) }
           }
         }
         const finalSlot = getSlot()
-        return { ok: true, method: 'fallback', ret: lastRet, name: finalSlot?.name || '', source: String(finalSlot?.sourceUrl || '').slice(0, 60) }
-      }, { idx: slotIdx, slotId: slotMeta?.id || '', url: dataUrl, mimeType: mime })
+        return {
+          ok: false,
+          method: 'failed',
+          ret: lastRet,
+          name: finalSlot?.name || '',
+          source: String(finalSlot?.sourceUrl || '').slice(0, 80)
+        }
+      }, { idx: slotIdx, slotId: slotMeta?.id || '', url: dataUrl, mimeType: mime, fileName: uploadFileName })
 
       console.log(`[AM] Slot ${slotIdx} apply result:`, JSON.stringify(applied))
-      if (!applied?.ok) throw new Error(`Foto slot ${i + 1} gagal diterapkan.`)
+      if (!applied?.ok) {
+        throw new Error(`Foto slot ${i + 1} gagal mengganti sample media (terpasang: ${applied?.name || 'unknown'}).`)
+      }
       await sleep(500)
     }
 
