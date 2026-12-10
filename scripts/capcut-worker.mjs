@@ -4,18 +4,20 @@ import capcut from './capcut.mjs';
 
 const WORKDIR = '/tmp/job';
 
-async function resolveSession(needSession) {
+async function resolveSession(needSession, cfgUid) {
   const envSession = (process.env.CAPCUT_SESSION || '').trim();
   if (envSession) {
     try {
-      const info = await capcut.accountInfo(envSession);
-      console.log(`[capcut-worker] Using secret session (userId=${info.userId})`);
-      return envSession;
+      // Validate directly against edit-api-sg (works from US GitHub runners without hitting US-routed www.capcut.com)
+      const ws = await capcut.getWorkspace(envSession);
+      const resolvedUid = cfgUid || ws.raw?.owner_id || ws.raw?.creator_id || ws.workspaceId;
+      console.log(`[capcut-worker] Using secret SG session (workspaceId=${ws.workspaceId}, uid=${resolvedUid})`);
+      return { session: envSession, uid: String(resolvedUid) };
     } catch (e) {
       console.log(`[capcut-worker] Secret session invalid/expired (${e.message}), falling back to temp mail...`);
     }
   }
-  if (!needSession) return null;
+  if (!needSession) return { session: null, uid: cfgUid || null };
 
   let lastErr = null;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
@@ -24,7 +26,7 @@ async function resolveSession(needSession) {
       const reg = await capcut.registerWithTempMail();
       if (!reg?.session) throw new Error('Registration returned empty session');
       console.log(`[capcut-worker] Temp account ready (userId=${reg.user?.userId || 'unknown'})`);
-      return reg.session;
+      return { session: reg.session, uid: String(reg.user?.userId || '') };
     } catch (e) {
       lastErr = e;
       console.error(`[capcut-worker] Temp register attempt ${attempt} failed: ${e.message}`);
@@ -65,12 +67,13 @@ async function main() {
 
   console.log(`[capcut-worker] templateId=${templateId} engine=${engine} mediaCount=${absMedia.length} out=${outputName}`);
 
-  const session = await resolveSession(engine === 'cloud');
+  const { session, uid } = await resolveSession(engine === 'cloud', cfg.uid || null);
   let meta = {};
 
   if (engine === 'cloud') {
     const opts = {
       session,
+      uid: uid || undefined,
       output: outputPath,
       fillFrame: cfg.fillFrame !== false,
       muxAudio: cfg.muxAudio !== false,
