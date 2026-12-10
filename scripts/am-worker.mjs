@@ -343,6 +343,7 @@ async function loadAndInspect(page, resolvedPreset, capturedAudio) {
       totalSlots: actualSlots.length,
       slots: actualSlots.map((s, idx) => ({
         index: typeof s?.index === 'number' ? s.index : idx,
+        id: String(s?.id || ''),
         name: String(s?.name || `slot_${idx + 1}`),
         type: String(s?.type || 'image')
       })),
@@ -512,20 +513,57 @@ async function runRender(cfg) {
       const mime = norm.mime || photo.mime || 'image/jpeg'
       const dataUrl = `data:${mime};base64,${buf.toString('base64')}`
 
-      console.log(`[AM] Apply photo ${i + 1}/${slotCount} (slot ${slotIdx})`)
-      const applied = await page.evaluate(async ({ idx, url }) => {
+      console.log(`[AM] Apply photo ${i + 1}/${slotCount} (slot ${slotIdx}, id=${slotMeta?.id || '-'})`)
+      const applied = await page.evaluate(async ({ idx, slotId, url, mimeType }) => {
         const AM = window.AM
-        if (typeof AM.setMedia === 'function') {
-          await AM.setMedia(idx, url)
-          return { ok: true, method: 'setMedia' }
-        }
-        if (typeof AM.applyMedia === 'function') {
-          await AM.applyMedia(idx, url)
-          return { ok: true, method: 'applyMedia' }
-        }
-        throw new Error('API setMedia/applyMedia tidak ditemukan.')
-      }, { idx: slotIdx, url: dataUrl })
+        const fn = typeof AM.applyMedia === 'function' ? AM.applyMedia.bind(AM) : (typeof AM.setMedia === 'function' ? AM.setMedia.bind(AM) : null)
+        if (!fn) throw new Error('API applyMedia/setMedia tidak ditemukan.')
 
+        const getSlot = () => {
+          const list = AM.getMediaSlots?.() || []
+          return list.find((s) => s?.index === idx || (slotId && s?.id === slotId)) || list[idx] || null
+        }
+        const before = getSlot()
+        const isReplaced = (after) => {
+          if (!after) return false
+          if (before && after.name && before.name && after.name !== before.name) return true
+          if (before && after.previewUrl && after.previewUrl !== before.previewUrl) return true
+          if (before && after.sourceUrl && after.sourceUrl !== before.sourceUrl) return true
+          if (after.blob) return true
+          return false
+        }
+
+        const makeFile = async () => {
+          const resp = await fetch(url)
+          const blob = await resp.blob()
+          const ext = mimeType.includes('png') ? 'png' : 'jpg'
+          return new File([blob], `photo_${idx}.${ext}`, { type: mimeType || blob.type || 'image/jpeg' })
+        }
+
+        const attempts = [
+          { label: 'idx+dataUrl', run: () => fn(idx, url) },
+          ...(slotId ? [{ label: 'id+dataUrl', run: () => fn(slotId, url) }] : []),
+          { label: 'idx+File', run: async () => fn(idx, await makeFile()) },
+          ...(slotId ? [{ label: 'id+File', run: async () => fn(slotId, await makeFile()) }] : [])
+        ]
+
+        let lastRet = null
+        for (const a of attempts) {
+          try {
+            lastRet = await a.run()
+            const after = getSlot()
+            if (isReplaced(after)) {
+              return { ok: true, method: a.label, ret: lastRet, name: after?.name || '', source: String(after?.sourceUrl || '').slice(0, 60) }
+            }
+          } catch (err) {
+            lastRet = { error: String(err?.message || err) }
+          }
+        }
+        const finalSlot = getSlot()
+        return { ok: true, method: 'fallback', ret: lastRet, name: finalSlot?.name || '', source: String(finalSlot?.sourceUrl || '').slice(0, 60) }
+      }, { idx: slotIdx, slotId: slotMeta?.id || '', url: dataUrl, mimeType: mime })
+
+      console.log(`[AM] Slot ${slotIdx} apply result:`, JSON.stringify(applied))
       if (!applied?.ok) throw new Error(`Foto slot ${i + 1} gagal diterapkan.`)
       await sleep(500)
     }
