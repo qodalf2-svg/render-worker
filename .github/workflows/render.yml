@@ -9,7 +9,7 @@ on:
         required: true
         type: string
       mode:
-        description: "Render mode: ffmpeg | exec | remotion | capcut"
+        description: "Render mode: ffmpeg | exec | remotion | capcut | am"
         required: true
         default: "ffmpeg"
         type: string
@@ -18,7 +18,7 @@ on:
         required: true
         type: string
       output_name:
-        description: "Expected output filename inside /tmp/job (optional for exec)"
+        description: "Expected output filename inside /tmp/job (optional for exec/inspect)"
         required: false
         default: "output.mp4"
         type: string
@@ -28,7 +28,7 @@ on:
         default: "false"
         type: string
       node_version:
-        description: "Node version for remotion/capcut mode"
+        description: "Node version for remotion/capcut/am mode"
         required: false
         default: "20"
         type: string
@@ -42,7 +42,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout worker scripts
-        if: inputs.mode == 'capcut'
+        if: inputs.mode == 'capcut' || inputs.mode == 'am'
         uses: actions/checkout@v4
         with:
           sparse-checkout: |
@@ -75,10 +75,31 @@ jobs:
           fi
 
       - name: Setup Node.js
-        if: inputs.mode == 'remotion' || inputs.mode == 'capcut'
+        if: inputs.mode == 'remotion' || inputs.mode == 'capcut' || inputs.mode == 'am'
         uses: actions/setup-node@v4
         with:
           node-version: ${{ inputs.node_version || '20' }}
+
+      - name: Cache Playwright for AM
+        if: inputs.mode == 'am'
+        uses: actions/cache@v4
+        with:
+          path: /tmp/pw-am
+          key: pw-am-playwright-core-v1
+
+      - name: Setup Playwright for AM
+        if: inputs.mode == 'am'
+        run: |
+          set -euo pipefail
+          if [ ! -d /tmp/pw-am/node_modules/playwright-core ]; then
+            mkdir -p /tmp/pw-am
+            (cd /tmp/pw-am && npm init -y >/dev/null && npm install --no-audit --no-fund playwright-core) 2>&1 | tee -a /tmp/job.log
+          fi
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
+            (cd /tmp/pw-am && npx playwright-core install chromium) 2>&1 | tee -a /tmp/job.log
+          else
+            echo "Using system Chrome: $(command -v google-chrome || command -v chromium || command -v chromium-browser)" | tee -a /tmp/job.log
+          fi
 
       - name: Execute render job
         id: render
@@ -87,6 +108,7 @@ jobs:
           PAYLOAD_B64: ${{ inputs.payload_b64 }}
           OUTPUT_NAME: ${{ inputs.output_name }}
           CAPCUT_SESSION: ${{ secrets.CAPCUT_SESSION }}
+          PLAYWRIGHT_DIR: /tmp/pw-am
         run: |
           set -uo pipefail
           REPO_DIR="$PWD"
@@ -105,6 +127,9 @@ jobs:
             EXIT_CODE=${PIPESTATUS[0]}
           elif [ "$JOB_MODE" = "capcut" ]; then
             node "${REPO_DIR}/scripts/capcut-worker.mjs" 2>&1 | tee -a /tmp/job.log
+            EXIT_CODE=${PIPESTATUS[0]}
+          elif [ "$JOB_MODE" = "am" ]; then
+            node "${REPO_DIR}/scripts/am-worker.mjs" 2>&1 | tee -a /tmp/job.log
             EXIT_CODE=${PIPESTATUS[0]}
           elif [ "$JOB_MODE" = "exec" ]; then
             echo "$PAYLOAD_B64" | base64 -d > /tmp/run_job.sh
