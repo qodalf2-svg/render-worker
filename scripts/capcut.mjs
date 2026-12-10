@@ -1,0 +1,1779 @@
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import { spawn, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const CAPCUT_WEB = 'https://www.capcut.com';
+const FEED_API = 'https://feed-api.capcutapi.com';
+const EDIT_API = 'https://edit-api-sg.capcut.com';
+const MAILTM = 'https://api.mail.tm';
+const AID = '348188';
+const APPVR = '20.7.0';
+const SDK_VERSION_WEB = '180.0.0';
+const SDK_VERSION_RENDER = '21.8.0';
+const SDK_VERSION_APP = '197.0.0';
+const TIMEOUT_MS = 20000;
+const XOR_KEY = 0x05;
+const DEFAULT_REGION = 'ID';
+const DEFAULT_PASSWORD = 'CapcutTemp123!';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+export class CapcutError extends Error {
+  constructor(message, options = {}) {
+    super(message);
+    this.name = 'CapcutError';
+    this.code = options.code ?? null;
+    this.status = options.status ?? null;
+    this.url = options.url ?? null;
+    this.body = options.body ?? null;
+  }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export function xor5hex(input) {
+  if (typeof input !== 'string') {
+    throw new CapcutError('Nilai harus berupa string', { code: 'INVALID_INPUT' });
+  }
+  return Buffer.from([...Buffer.from(input, 'utf8')].map((b) => b ^ XOR_KEY)).toString('hex');
+}
+
+export function webSign(pathname, { ts = Math.floor(Date.now() / 1000), pf = '7', tdid = 'web' } = {}) {
+  return crypto
+    .createHash('md5')
+    .update(`9e2c|${pathname.slice(-7)}|${pf === '7' ? 7 : 0}|${APPVR}|${ts}|${tdid}|11ac`)
+    .digest('hex');
+}
+
+function apiHeaders(pathname, { pf = '7', session = null } = {}) {
+  const ts = Math.floor(Date.now() / 1000);
+  const headers = {
+    'content-type': 'application/json',
+    loc: 'sg',
+    'app-sdk-version': pf === '7' ? SDK_VERSION_WEB : SDK_VERSION_APP,
+    lan: 'en',
+    pf,
+    appvr: APPVR,
+    tdid: 'web',
+    'sign-ver': '1',
+    sign: webSign(pathname, { ts, pf }),
+    'device-time': String(ts),
+    origin: CAPCUT_WEB,
+    referer: `${CAPCUT_WEB}/`,
+    'user-agent': UA,
+  };
+  if (session) headers.cookie = session.startsWith('sessionid=') ? session : `sessionid=${session}`;
+  return headers;
+}
+
+async function request(url, { method = 'GET', headers = {}, body, retries = 2, json = true } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    try {
+      const response = await fetch(url, { method, headers, body, signal: controller.signal });
+      const text = await response.text();
+      if (!json) return { payload: text, response, text };
+      let payload;
+      try {
+        payload = text ? JSON.parse(text) : null;
+      } catch {
+        throw new CapcutError('Respons bukan JSON', {
+          code: 'INVALID_RESPONSE',
+          status: response.status,
+          url,
+          body: text.slice(0, 300),
+        });
+      }
+      if (!response.ok && !payload?.ret) {
+        throw new CapcutError(payload?.message || payload?.data?.description || `HTTP ${response.status}`, {
+          code: payload?.error_code ?? response.status,
+          status: response.status,
+          url,
+          body: payload,
+        });
+      }
+      return { payload, response, text };
+    } catch (error) {
+      lastError = error;
+      if (error instanceof CapcutError && error.code !== 'NETWORK_ERROR') throw error;
+      if (attempt === retries) break;
+      await sleep(400 * (attempt + 1));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  if (lastError instanceof CapcutError) throw lastError;
+  throw new CapcutError(lastError?.message ?? 'Permintaan gagal', {
+    code: 'NETWORK_ERROR',
+    url,
+    body: lastError?.cause ?? null,
+  });
+}
+
+function cookiesFrom(response) {
+  const raw = response.headers.getSetCookie?.() ?? [];
+  return raw.map((line) => line.split(';')[0]).filter((cookie) => cookie.includes('='));
+}
+
+function sessionFrom(cookies) {
+  return cookies.find((cookie) => cookie.startsWith('sessionid=')) ?? null;
+}
+
+function passportQuery({ language = 'en', checkRegion = 1 } = {}) {
+  return new URLSearchParams({
+    aid: AID,
+    account_sdk_source: 'web',
+    language,
+    check_region: String(checkRegion),
+  }).toString();
+}
+
+function assertSuccess(payload, url) {
+  if (!payload || typeof payload !== 'object') {
+    throw new CapcutError('Respons kosong', { code: 'EMPTY_RESPONSE', url });
+  }
+  if (payload.message && payload.message !== 'success') {
+    throw new CapcutError(payload.message, { code: payload.error_code ?? null, url, body: payload });
+  }
+  if (payload.ret !== undefined && payload.ret !== 0 && payload.ret !== '0') {
+    throw new CapcutError(payload.errmsg || `ret ${payload.ret}`, { code: payload.ret, url, body: payload });
+  }
+  return payload;
+}
+
+export function normalizeUser(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    userId: raw.user_id_str ?? String(raw.user_id ?? ''),
+    name: raw.screen_name ?? raw.name ?? '',
+    avatar: raw.avatar_url ?? '',
+    email: raw.email ?? null,
+    isBlocked: Boolean(raw.is_blocked),
+    raw,
+  };
+}
+
+export function normalizeTemplate(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    id: String(raw.web_id ?? raw.template_id ?? raw.id ?? ''),
+    title: raw.title ?? raw.template_name ?? '',
+    shortTitle: raw.short_title ?? '',
+    author: raw.author
+      ? {
+          uid: String(raw.author.uid ?? raw.author.web_uid ?? ''),
+          name: raw.author.nickname ?? raw.author.name ?? raw.author.unique_id ?? '',
+          avatar: raw.author.avatar ?? raw.author.avatar_url ?? '',
+          secUid: raw.author.sec_uid ?? raw.author.secUid ?? null,
+        }
+      : null,
+    cover: raw.cover_url ?? raw.cover ?? '',
+    video: raw.video_url ?? raw.videoUrl ?? '',
+    templateUrl: raw.template_url ?? raw.templateURL ?? '',
+    draftUrl: raw.draft_url ?? raw.draftUrl ?? raw.draft_package_url ?? '',
+    duration: raw.duration ?? null,
+    usageAmount: raw.usage_amount ?? raw.useCount ?? 0,
+    playAmount: raw.play_amount ?? 0,
+    likeCount: raw.like_count ?? raw.likeCount ?? 0,
+    shareCount: raw.share_count ?? 0,
+    createTime: raw.create_time ?? null,
+    ratio: raw.video_ratio ?? null,
+    width: raw.cover_width ?? null,
+    height: raw.cover_height ?? null,
+    raw,
+  };
+}
+
+export async function sendCode(email, { password = DEFAULT_PASSWORD, language = 'en' } = {}) {
+  if (!email || typeof email !== 'string') {
+    throw new CapcutError('Email wajib diisi', { code: 'INVALID_INPUT' });
+  }
+  const query = passportQuery({ language });
+  const body = new URLSearchParams({
+    mix_mode: '1',
+    email: xor5hex(email),
+    password: xor5hex(password),
+    type: '34',
+    fixed_mix_mode: '1',
+  }).toString();
+  const url = `${CAPCUT_WEB}/passport/web/email/send_code/?${query}`;
+  const { payload } = await request(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      appid: AID,
+      origin: CAPCUT_WEB,
+      referer: `${CAPCUT_WEB}/`,
+      'user-agent': UA,
+    },
+    body,
+  });
+  assertSuccess(payload, url);
+  return {
+    email: payload.data?.email ?? email,
+    ticket: payload.data?.email_ticket ?? null,
+    raw: payload,
+  };
+}
+
+export async function register(email, code, options = {}) {
+  const password = options.password ?? DEFAULT_PASSWORD;
+  const region = options.region ?? DEFAULT_REGION;
+  const language = options.language ?? 'en';
+  const birthday = options.birthday ?? '2000-01-01';
+  if (!email || !code) {
+    throw new CapcutError('Email dan kode verifikasi wajib diisi', { code: 'INVALID_INPUT' });
+  }
+  const query = passportQuery({ language });
+  const body = new URLSearchParams({
+    mix_mode: '1',
+    email: xor5hex(email),
+    code: xor5hex(String(code)),
+    password: xor5hex(password),
+    type: '34',
+    birthday,
+    force_user_region: region,
+    biz_param: '{}',
+    check_region: '1',
+    fixed_mix_mode: '1',
+  }).toString();
+  const url = `${CAPCUT_WEB}/passport/web/email/register_verify_login/?${query}`;
+  const { payload, response } = await request(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      appid: AID,
+      origin: CAPCUT_WEB,
+      referer: `${CAPCUT_WEB}/`,
+      'user-agent': UA,
+    },
+    body,
+  });
+  assertSuccess(payload, url);
+  const cookies = cookiesFrom(response);
+  return {
+    user: normalizeUser(payload.data),
+    session: sessionFrom(cookies),
+    cookies,
+    raw: payload,
+  };
+}
+
+export async function login(email, password, { language = 'en' } = {}) {
+  if (!email || !password) {
+    throw new CapcutError('Email dan password wajib diisi', { code: 'INVALID_INPUT' });
+  }
+  const query = passportQuery({ language });
+  const body = new URLSearchParams({
+    mix_mode: '1',
+    email: xor5hex(email),
+    password: xor5hex(password),
+    type: '34',
+    fixed_mix_mode: '1',
+  }).toString();
+  const url = `${CAPCUT_WEB}/passport/web/email/login/?${query}`;
+  const { payload, response } = await request(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      appid: AID,
+      origin: CAPCUT_WEB,
+      referer: `${CAPCUT_WEB}/`,
+      'user-agent': UA,
+    },
+    body,
+  });
+  assertSuccess(payload, url);
+  const cookies = cookiesFrom(response);
+  return {
+    user: normalizeUser(payload.data),
+    session: sessionFrom(cookies),
+    cookies,
+    raw: payload,
+  };
+}
+
+export async function accountInfo(session, { language = 'en' } = {}) {
+  if (!session || typeof session !== 'string') {
+    throw new CapcutError('Sesi wajib diisi', { code: 'INVALID_INPUT' });
+  }
+  const url = `${CAPCUT_WEB}/passport/web/account/info/?${passportQuery({ language })}`;
+  const { payload } = await request(url, {
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      appid: AID,
+      origin: CAPCUT_WEB,
+      referer: `${CAPCUT_WEB}/`,
+      'user-agent': UA,
+      cookie: session.startsWith('sessionid=') ? session : `sessionid=${session}`,
+    },
+  });
+  assertSuccess(payload, url);
+  return normalizeUser(payload.data);
+}
+
+export async function createTempInbox(options = {}) {
+  const prefix = options.prefix ?? 'lucif';
+  const domain = options.domain ?? null;
+  const password = options.password ?? DEFAULT_PASSWORD;
+  let host = domain;
+  if (!host) {
+    const { payload } = await request(`${MAILTM}/domains`);
+    const list = payload?.['hydra:member'] ?? [];
+    host = list[0]?.domain;
+    if (!host) throw new CapcutError('Tidak ada domain mail.tm tersedia', { code: 'NO_DOMAIN', url: `${MAILTM}/domains` });
+  }
+  const random = Math.random().toString(36).slice(2, 10);
+  const address = `${prefix}${random}@${host}`;
+  const body = JSON.stringify({ address, password });
+  const { payload, response } = await request(`${MAILTM}/accounts`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body,
+  });
+  if (!response.ok) {
+    throw new CapcutError('Gagal membuat inbox', { code: 'INBOX_ERROR', url: `${MAILTM}/accounts`, body: payload });
+  }
+  const tokenPayload = await request(`${MAILTM}/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body,
+  });
+  const token = tokenPayload.payload?.token;
+  if (!token) {
+    throw new CapcutError('Gagal mendapatkan token mail.tm', { code: 'INBOX_TOKEN_ERROR', url: `${MAILTM}/token` });
+  }
+  return {
+    address,
+    password,
+    id: payload.id ?? null,
+    token,
+    raw: payload,
+  };
+}
+
+export async function waitForCode(inbox, options = {}) {
+  const timeoutMs = options.timeoutMs ?? 90000;
+  const intervalMs = options.intervalMs ?? 4000;
+  const sender = options.sender ?? 'capcut.com';
+  if (!inbox?.token) {
+    throw new CapcutError('Inbox tidak valid, butuh token mail.tm', { code: 'INVALID_INPUT' });
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(intervalMs);
+    const { payload } = await request(`${MAILTM}/messages`, {
+      headers: { authorization: `Bearer ${inbox.token}` },
+    });
+    for (const message of payload?.['hydra:member'] ?? []) {
+      const from = message?.from?.address ?? '';
+      const subject = message?.subject ?? '';
+      if (sender && !from.includes(sender)) continue;
+      const match = subject.match(/\b(\d{6})\b/);
+      if (match) return { code: match[1], message, subject };
+    }
+  }
+  throw new CapcutError('Kode verifikasi tidak diterima sebelum timeout', { code: 'CODE_TIMEOUT' });
+}
+
+export async function registerWithTempMail(options = {}) {
+  const region = options.region ?? DEFAULT_REGION;
+  const password = options.password ?? DEFAULT_PASSWORD;
+  const inbox = await createTempInbox({ prefix: options.prefix, domain: options.domain, password });
+  await sendCode(inbox.address, { password, region });
+  const { code } = await waitForCode(inbox, { timeoutMs: options.timeoutMs, intervalMs: options.intervalMs });
+  const result = await register(inbox.address, code, { password, region });
+  return { inbox, code, ...result };
+}
+
+export async function searchTemplates(keyword, { count = 20, cursor = 0, session = null } = {}) {
+  if (!keyword || typeof keyword !== 'string') {
+    throw new CapcutError('Keyword wajib diisi', { code: 'INVALID_INPUT' });
+  }
+  const path = '/lv/v1/search/templates';
+  const { payload } = await request(`${FEED_API}${path}`, {
+    method: 'POST',
+    headers: apiHeaders(path, { pf: '0', session }),
+    body: JSON.stringify({ keyword, count, cursor, sdk_version: SDK_VERSION_APP }),
+  });
+  assertSuccess(payload, `${FEED_API}${path}`);
+  const list = payload.data?.template_list ?? [];
+  return {
+    items: list.map(normalizeTemplate),
+    nextCursor: payload.data?.next_cursor ?? null,
+    hasMore: Boolean(payload.data?.has_more),
+    searchId: payload.data?.search_id ?? null,
+    raw: payload,
+  };
+}
+
+export async function getTemplate(templateId, { session = null } = {}) {
+  const id = String(templateId ?? '').trim();
+  if (!id) throw new CapcutError('templateId wajib diisi', { code: 'INVALID_INPUT' });
+  const path = '/lv/v1/cc_web/replicate/multi_get_templates';
+  const { payload } = await request(`${EDIT_API}${path}`, {
+    method: 'POST',
+    headers: apiHeaders(path, { pf: '7', session }),
+    body: JSON.stringify({
+      biz_id: null,
+      id: [id],
+      enter_from: 'template_editor',
+      sdk_version: SDK_VERSION_WEB,
+      cc_web_version: 0,
+    }),
+  });
+  assertSuccess(payload, `${EDIT_API}${path}`);
+  const raw = payload.data?.templates?.[0] ?? null;
+  if (!raw) throw new CapcutError('Template tidak ditemukan', { code: 'NOT_FOUND', url: `${EDIT_API}${path}` });
+  return { template: normalizeTemplate(raw), raw };
+}
+
+export async function fetchTemplateDetail(templateId, { session = null } = {}) {
+  return getTemplate(templateId, { session });
+}
+
+export async function downloadTemplate(input, { session = null } = {}) {
+  let url = input;
+  if (!/^https?:\/\//.test(String(input))) {
+    const { template } = await getTemplate(input, { session });
+    url = template.templateUrl || template.draftUrl;
+    if (!url) throw new CapcutError('Template tidak punya URL unduhan', { code: 'NO_DOWNLOAD_URL' });
+  }
+  const response = await fetch(url, { headers: { 'user-agent': UA } });
+  const buffer = Buffer.from(await response.arrayBuffer());
+  if (!response.ok || buffer.slice(0, 4).toString('hex') !== '504b0304') {
+    throw new CapcutError('Gagal mengunduh template ZIP', {
+      code: 'DOWNLOAD_ERROR',
+      status: response.status,
+      url,
+      body: `bytes ${buffer.length}`,
+    });
+  }
+  return { buffer, url, size: buffer.length };
+}
+
+export function unzip(buffer) {
+  if (buffer.slice(0, 4).toString('hex') !== '504b0304') {
+    throw new CapcutError('Bukan file ZIP valid', { code: 'INVALID_ZIP' });
+  }
+  let eocd = -1;
+  for (let i = buffer.length - 22; i >= Math.max(0, buffer.length - 66000); i -= 1) {
+    if (buffer.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new CapcutError('Central directory ZIP tidak ditemukan', { code: 'INVALID_ZIP' });
+  const total = buffer.readUInt16LE(eocd + 10);
+  const directoryOffset = buffer.readUInt32LE(eocd + 16);
+  const files = [];
+  let pointer = directoryOffset;
+  for (let index = 0; index < total; index += 1) {
+    if (pointer + 46 > buffer.length || buffer.readUInt32LE(pointer) !== 0x02014b50) break;
+    const flags = buffer.readUInt16LE(pointer + 8);
+    const method = buffer.readUInt16LE(pointer + 10);
+    const compressedSize = buffer.readUInt32LE(pointer + 20);
+    const uncompressedSize = buffer.readUInt32LE(pointer + 24);
+    const nameLength = buffer.readUInt16LE(pointer + 28);
+    const extraLength = buffer.readUInt16LE(pointer + 30);
+    const commentLength = buffer.readUInt16LE(pointer + 32);
+    const localOffset = buffer.readUInt32LE(pointer + 42);
+    const name = buffer.slice(pointer + 46, pointer + 46 + nameLength).toString('utf8');
+    pointer += 46 + nameLength + extraLength + commentLength;
+    if (name.endsWith('/')) {
+      files.push({ name, size: 0, data: Buffer.alloc(0) });
+      continue;
+    }
+    const localNameLength = buffer.readUInt16LE(localOffset + 26);
+    const localExtraLength = buffer.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+    if (compressedSize === 0 && (flags & 8)) {
+      throw new CapcutError('Ukuran entri ZIP tidak tersedia', { code: 'INVALID_ZIP' });
+    }
+    const data = buffer.slice(dataStart, dataStart + compressedSize);
+    let content;
+    if (method === 0) content = data;
+    else if (method === 8) content = zlib.inflateRawSync(data);
+    else throw new CapcutError(`Metode kompresi ZIP tidak didukung: ${method}`, { code: 'UNSUPPORTED_METHOD' });
+    files.push({ name, size: uncompressedSize, data: content });
+  }
+  return files;
+}
+
+export function parseTemplateZip(buffer) {
+  const files = unzip(buffer);
+  const entry = files.find((f) => f.name === 'template.json' || f.name.endsWith('/template.json'))
+    ?? files.find((f) => f.name.endsWith('.json'));
+  if (!entry) throw new CapcutError('template.json tidak ditemukan di dalam ZIP', { code: 'NO_TEMPLATE_JSON' });
+  let draft;
+  try {
+    draft = JSON.parse(entry.data.toString('utf8'));
+  } catch {
+    throw new CapcutError('template.json bukan JSON valid', { code: 'INVALID_DRAFT' });
+  }
+  const videos = files.filter((f) => /^\/?videos\//.test(f.name) && !f.name.endsWith('/'));
+  const audios = files.filter((f) => /^\/?audios\//.test(f.name) && !f.name.endsWith('/'));
+  const covers = files.filter((f) => /^\/?videos\/covers\//.test(f.name));
+  return {
+    draft,
+    draftJson: entry.data.toString('utf8'),
+    files: files.map((f) => ({ name: f.name, size: f.size })),
+    assets: {
+      videos: videos.map((f) => ({ name: f.name, size: f.size })),
+      audios: audios.map((f) => ({ name: f.name, size: f.size })),
+      covers: covers.map((f) => ({ name: f.name, size: f.size })),
+    },
+    hasWatermark: false,
+  };
+}
+
+export async function getTemplateDraft(templateId, { session = null } = {}) {
+  const { buffer } = await downloadTemplate(templateId, { session });
+  return { ...parseTemplateZip(buffer), zip: buffer };
+}
+
+export async function useTemplate(templateId, { session = null, reportUsage = true } = {}) {
+  const id = String(templateId ?? '').trim();
+  if (!id) throw new CapcutError('templateId wajib diisi', { code: 'INVALID_INPUT' });
+  const { template } = await getTemplate(id, { session });
+  const { buffer } = await downloadTemplate(template.templateUrl || template.draftUrl || id, { session });
+  const parsed = parseTemplateZip(buffer);
+  let usageReported = false;
+  if (reportUsage) {
+    try {
+      const path = '/lv/v1/cc_web/replicate/add_usage_amount';
+      const { payload } = await request(`${EDIT_API}${path}`, {
+        method: 'POST',
+        headers: apiHeaders(path, { pf: '7', session }),
+        body: JSON.stringify({
+          biz_id: null,
+          id,
+          usage_amount: 1,
+          enter_from: 'template_editor',
+          sdk_version: SDK_VERSION_WEB,
+        }),
+      });
+      usageReported = payload?.ret === 0 || payload?.ret === '0';
+    } catch {
+      usageReported = false;
+    }
+  }
+  return {
+    template,
+    draft: parsed.draft,
+    assets: parsed.assets,
+    fileCount: parsed.files.length,
+    hasWatermark: parsed.hasWatermark,
+    usageReported,
+    zip: buffer,
+  };
+}
+
+function runFfmpeg(args, timeoutMs = 600000) {
+  if (process.env.CAPCUT_DEBUG) {
+    try { fs.writeFileSync(process.env.CAPCUT_DEBUG, JSON.stringify(args, null, 1)); } catch {}
+  }
+  return new Promise((resolve, reject) => {
+    const child = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', ...args]);
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new CapcutError('ffmpeg timeout', { code: 'FFMPEG_TIMEOUT' }));
+    }, timeoutMs);
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+      if (stderr.length > 40000) stderr = stderr.slice(-20000);
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(new CapcutError('ffmpeg tidak ditemukan', { code: 'FFMPEG_MISSING', body: error.message }));
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new CapcutError(`ffmpeg exit ${code}`, { code: 'FFMPEG_ERROR', body: stderr.slice(-8000) }));
+    });
+  });
+}
+
+export function applyMediaToDraft(draft, mediaFiles) {
+  if (!draft || !Array.isArray(draft.tracks)) {
+    throw new CapcutError('Draft tidak valid', { code: 'INVALID_DRAFT' });
+  }
+  if (!Array.isArray(mediaFiles) || mediaFiles.length === 0) {
+    throw new CapcutError('Minimal satu file media wajib diisi', { code: 'INVALID_INPUT' });
+  }
+  const videoTrack = draft.tracks.find((t) => t.type === 'video' && (t.segments?.length ?? 0) > 0);
+  const segments = videoTrack?.segments ?? [];
+  if (segments.length === 0) {
+    throw new CapcutError('Template tidak punya segmen video', { code: 'NO_VIDEO_SEGMENTS' });
+  }
+  const materials = draft.materials ?? {};
+  const videos = materials.videos ?? [];
+  const byId = new Map(videos.map((v) => [v.id, v]));
+  const updated = JSON.parse(JSON.stringify(draft));
+  const mapping = [];
+  segments.forEach((segment, index) => {
+    const media = mediaFiles[index % mediaFiles.length];
+    const material = byId.get(segment.material_id);
+    const durationUs = segment.target_timerange?.duration ?? segment.source_timerange?.duration ?? 0;
+    if (material) material.path = media;
+    else videos.push({ id: segment.material_id, path: media, type: 'video', width: 0, height: 0, duration: durationUs, has_audio: false });
+    segment.source_timerange = { start: 0, duration: durationUs };
+    mapping.push({ segmentId: segment.id, media, durationUs });
+  });
+  return { draft: updated, mapping, segmentCount: segments.length };
+}
+
+const FONT_CANDIDATES = [
+  '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+  '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+  '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
+];
+
+function findFont() {
+  return FONT_CANDIDATES.find((f) => fs.existsSync(f)) ?? null;
+}
+
+function drawtextEscape(text) {
+  return String(text).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/:/g, '\\:').replace(/%/g, '\\%').replace(/,/g, '\\,');
+}
+
+function transitionToFfmpeg(name) {
+  const n = String(name ?? '').toLowerCase();
+  if (/fade|pudar|tilt/.test(n)) return 'fade';
+  if (/mix|campur|dissolve/.test(n)) return 'dissolve';
+  if (/pull/.test(n)) return 'smoothup';
+  if (/comic|wipe|slide/.test(n)) return 'wipeleft';
+  return 'fade';
+}
+
+function colorFilterToFfmpeg(name, value) {
+  const n = String(name ?? '').toLowerCase();
+  const v = Math.max(0, Math.min(1, Number(value) || 0.5));
+  if (/bw|black.?white|mono|monokrom/.test(n)) {
+    return 'hue=s=0';
+  }
+  if (/4k|clarity|jernih|hd/.test(n)) {
+    return `unsharp=5:5:${(0.8 * v).toFixed(2)},eq=contrast=${(1 + 0.05 * v).toFixed(3)}:saturation=${(1 + 0.1 * v).toFixed(3)}`;
+  }
+  return `eq=contrast=${(1 + 0.04 * v).toFixed(3)}:saturation=${(1 + 0.08 * v).toFixed(3)}:brightness=${(0.02 * v).toFixed(3)}`;
+}
+
+function videoEffectToFfmpeg(name) {
+  const n = String(name ?? '').toLowerCase();
+  if (/flash|kilat/.test(n)) {
+    return { filter: "eq=brightness='0.25*abs(sin(2*PI*t*6))':enable='between(t,PLACE_START,PLACE_END)'" };
+  }
+  if (/blur|halo/.test(n)) {
+    return { filter: "boxblur=2:1:enable='between(t,PLACE_START,PLACE_END)'" };
+  }
+  return null;
+}
+
+function parseTextMaterial(textMaterial) {
+  let content = null;
+  try {
+    content = JSON.parse(textMaterial.content);
+  } catch {
+    return null;
+  }
+  const text = content?.text ?? '';
+  if (!text) return null;
+  const style = content?.styles?.[0] ?? {};
+  const rgb = style?.fill?.content?.solid?.color ?? [255, 255, 255];
+  const hex = rgb.slice(0, 3).map((c) => Math.max(0, Math.min(255, Math.round(c))).toString(16).padStart(2, '0')).join('');
+  return {
+    text,
+    color: `0x${hex}`,
+    size: style?.size ?? textMaterial.font_size ?? 24,
+    shadow: style?.shadows?.[0] ?? null,
+  };
+}
+
+export async function renderTemplate(templateId, mediaFiles, options = {}) {
+  if (!Array.isArray(mediaFiles) || mediaFiles.length === 0) {
+    throw new CapcutError('Minimal satu file media wajib diisi', { code: 'INVALID_INPUT' });
+  }
+  for (const file of mediaFiles) {
+    if (!fs.existsSync(file)) throw new CapcutError(`File tidak ditemukan: ${file}`, { code: 'FILE_NOT_FOUND' });
+  }
+  const output = options.output ?? path.join(os.tmpdir(), `capcut-${Date.now()}.mp4`);
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capcut-render-'));
+  const { zip, draft } = await getTemplateDraft(templateId, { session: options.session });
+  const { draft: updatedDraft, mapping, segmentCount } = applyMediaToDraft(draft, mediaFiles);
+  fs.writeFileSync(path.join(workDir, 'template.json'), JSON.stringify(updatedDraft));
+
+  const entries = unzip(zip);
+  const audioEntries = entries.filter((f) => /^\/?(audios|audio)\//.test(f.name) && !f.name.endsWith('/'));
+  const audioByPath = new Map();
+  audioEntries.forEach((entry, index) => {
+    const file = path.join(workDir, `audio_${index}${path.extname(entry.name) || '.m4a'}`);
+    fs.writeFileSync(file, entry.data);
+    audioByPath.set(entry.name.replace(/^\//, ''), file);
+    audioByPath.set('audios/' + entry.name.replace(/^\/?(audios|audio)\//, ''), file);
+  });
+
+  const canvas = updatedDraft.canvas_config ?? { width: 720, height: 1280 };
+  const totalUs = updatedDraft.duration ?? mapping.reduce((sum, m) => sum + m.durationUs, 0);
+  const totalSec = totalUs / 1e6;
+  const materials = updatedDraft.materials ?? {};
+  const videoTrack = updatedDraft.tracks.find((t) => t.type === 'video' && (t.segments?.length ?? 0) > 0);
+  const segments = videoTrack.segments;
+  const transitionById = new Map((materials.transitions ?? []).map((t) => [t.id, t]));
+  const effectById = new Map((materials.effects ?? []).map((e) => [e.id, e]));
+  const videoEffectById = new Map((materials.video_effects ?? []).map((e) => [e.id, e]));
+  const textById = new Map((materials.texts ?? []).map((t) => [t.id, t]));
+  const audioById = new Map((materials.audios ?? []).map((a) => [a.id, a]));
+
+  const args = [];
+  const filters = [];
+  const imageExts = ['.jpg', '.jpeg', '.png', '.webp', '.gif'];
+
+  segments.forEach((segment, index) => {
+    const file = mediaFiles[index % mediaFiles.length];
+    const ext = path.extname(file).toLowerCase();
+    if (imageExts.includes(ext)) {
+      const srcDur = (segment.source_timerange?.duration ?? segment.target_timerange.duration) / 1e6;
+      args.push('-loop', '1', '-t', String(srcDur.toFixed(3)), '-i', file);
+    } else {
+      args.push('-i', file);
+    }
+  });
+
+  const audioInputs = [];
+  updatedDraft.tracks
+    .filter((t) => t.type === 'audio')
+    .forEach((track) => {
+      for (const segment of track.segments ?? []) {
+        const material = audioById.get(segment.material_id);
+        if (!material) continue;
+        const file = audioByPath.get(material.path) ?? audioByPath.get(String(material.path).replace(/^\//, ''));
+        if (!file) continue;
+        audioInputs.push({
+          file,
+          startUs: segment.target_timerange?.start ?? 0,
+          durationUs: segment.target_timerange?.duration ?? material.duration ?? totalUs,
+          volume: segment.volume ?? material.volume ?? 1,
+        });
+      }
+    });
+  audioInputs.forEach((audio) => args.push('-i', audio.file));
+
+  segments.forEach((segment, index) => {
+    const targetSec = segment.target_timerange.duration / 1e6;
+    const speed = segment.speed && segment.speed > 0 ? segment.speed : 1;
+    const srcStart = (segment.source_timerange?.start ?? 0) / 1e6;
+    const srcSec = segment.source_timerange?.duration
+      ? segment.source_timerange.duration / 1e6
+      : targetSec * speed;
+    let chain = `[${index}:v]trim=start=${srcStart.toFixed(3)}:duration=${srcSec.toFixed(3)},setpts=PTS-STARTPTS,settb=1/30`;
+    if (Math.abs(speed - 1) > 0.001) chain += `,setpts=PTS/${speed}`;
+    chain += `,scale=${canvas.width}:${canvas.height}:force_original_aspect_ratio=decrease,` +
+      `pad=${canvas.width}:${canvas.height}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
+    const refs = segment.extra_material_refs ?? [];
+    for (const refId of refs) {
+      const colorEffect = effectById.get(refId);
+      if (colorEffect?.type === 'filter') {
+        chain += `,${colorFilterToFfmpeg(colorEffect.name, colorEffect.value)}`;
+        break;
+      }
+    }
+    chain += `,format=yuv420p[v${index}]`;
+    filters.push(chain);
+  });
+
+  let current = 'v0';
+  let cumSec = segments[0].target_timerange.duration / 1e6;
+  for (let i = 1; i < segments.length; i += 1) {
+    const prev = segments[i - 1];
+    const transId = (prev.extra_material_refs ?? []).find((id) => transitionById.has(id));
+    const trans = transId ? transitionById.get(transId) : null;
+    const segSec = segments[i].target_timerange.duration / 1e6;
+    if (trans?.duration) {
+      const dur = Math.min(trans.duration / 1e6, cumSec * 0.8, segSec * 0.8);
+      const offset = Math.max(0, cumSec - dur);
+      const out = `x${i}`;
+      filters.push(`[${current}][v${i}]xfade=transition=${transitionToFfmpeg(trans.name)}:duration=${dur.toFixed(3)}:offset=${offset.toFixed(3)},settb=1/30[${out}]`);
+      current = out;
+      cumSec = offset + dur + (segSec - dur);
+    } else {
+      const out = `c${i}`;
+      filters.push(`[${current}][v${i}]concat=n=2:v=1:a=0,settb=1/30[${out}]`);
+      current = out;
+      cumSec += segSec;
+    }
+  }
+
+  const effectTrack = updatedDraft.tracks.filter((t) => t.type === 'effect');
+  for (const track of effectTrack) {
+    for (const segment of track.segments ?? []) {
+      const material = videoEffectById.get(segment.material_id);
+      if (!material) continue;
+      const approx = videoEffectToFfmpeg(material.name);
+      if (!approx) continue;
+      const start = (segment.target_timerange?.start ?? 0) / 1e6;
+      const end = start + (segment.target_timerange?.duration ?? 0) / 1e6;
+      const out = `e${current}`;
+      filters.push(`[${current}]${approx.filter.replaceAll('PLACE_START', start.toFixed(2)).replaceAll('PLACE_END', end.toFixed(2))}[${out}]`);
+      current = out;
+    }
+  }
+
+  const font = findFont();
+  const textSegments = [];
+  updatedDraft.tracks
+    .filter((t) => t.type === 'sticker')
+    .forEach((track) => {
+      for (const segment of track.segments ?? []) {
+        const material = textById.get(segment.material_id);
+        if (!material) continue;
+        const parsed = parseTextMaterial(material);
+        if (!parsed) continue;
+        textSegments.push({ segment, parsed });
+      }
+    });
+  for (const { segment, parsed } of textSegments) {
+    const start = (segment.target_timerange?.start ?? 0) / 1e6;
+    const end = start + (segment.target_timerange?.duration ?? 0) / 1e6;
+    const y = segment.clip?.transform?.y ?? 0.5;
+    const scale = segment.clip?.scale?.x ?? 1;
+    const fontSize = Math.max(8, Math.round(parsed.size * (segment.clip?.scale?.x ?? 1) || parsed.size * scale));
+    const parts = [
+      `text='${drawtextEscape(parsed.text)}'`,
+      `fontcolor=0x${parsed.color.replace('0x', '')}`,
+      `fontsize=${fontSize}`,
+      'x=(w-tw)/2',
+      `y=(h-th)*${y.toFixed(3)}`,
+      `enable='between(t,${start.toFixed(2)},${end.toFixed(2)})'`,
+    ];
+    if (font) parts.unshift(`fontfile=${font}`);
+    if (parsed.shadow) {
+      parts.push(`shadowx=${Math.round(parsed.shadow.distance ?? 2)}`, `shadowy=${Math.round(parsed.shadow.distance ?? 2)}`, `shadowcolor=black@${parsed.shadow.alpha ?? 0.5}`);
+    }
+    const out = `t${current}`;
+    filters.push(`[${current}]drawtext=${parts.join(':')}[${out}]`);
+    current = out;
+  }
+  filters.push(`[${current}]null[vout]`);
+
+  const audioFilters = [];
+  audioInputs.forEach((audio, index) => {
+    const inputIndex = segments.length + index;
+    const startMs = Math.round(audio.startUs / 1000);
+    const durSec = audio.durationUs / 1e6;
+    audioFilters.push(
+      `[${inputIndex}:a]atrim=duration=${durSec.toFixed(3)},asetpts=PTS-STARTPTS,` +
+      `volume=${Number(audio.volume).toFixed(2)},adelay=${startMs}:all=1[a${index}]`,
+    );
+  });
+  if (audioInputs.length > 0) {
+    const labels = audioInputs.map((_, i) => `[a${i}]`).join('');
+    audioFilters.push(`${labels}amix=inputs=${audioInputs.length}:normalize=0,apad,atrim=duration=${totalSec.toFixed(3)}[aout]`);
+  }
+
+  args.push('-filter_complex', [...filters, ...audioFilters].join(';'), '-map', '[vout]');
+  if (audioInputs.length > 0) args.push('-map', '[aout]');
+  args.push('-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p', '-r', '30');
+  if (audioInputs.length > 0) args.push('-c:a', 'aac', '-b:a', '192k');
+  args.push(output);
+
+  await runFfmpeg(args, options.timeoutMs ?? 600000);
+
+  return {
+    output,
+    templateId: String(templateId),
+    segmentCount,
+    mapping,
+    durationSec: totalSec,
+    canvas,
+    transitions: (materials.transitions ?? []).length,
+    texts: textSegments.length,
+    audioClips: audioInputs.length,
+    draft: updatedDraft,
+    draftJsonPath: path.join(workDir, 'template.json'),
+    workDir,
+  };
+}
+
+function crc32(buffer) {
+  let table = crc32.table;
+  if (!table) {
+    table = crc32.table = new Int32Array(256);
+    for (let i = 0; i < 256; i += 1) {
+      let c = i;
+      for (let j = 0; j < 8; j += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      table[i] = c;
+    }
+  }
+  let crc = -1;
+  for (let i = 0; i < buffer.length; i += 1) crc = table[(crc ^ buffer[i]) & 0xff] ^ (crc >>> 8);
+  return (~crc) >>> 0;
+}
+
+function hmacSha256(key, data) {
+  return crypto.createHmac('sha256', key).update(data).digest();
+}
+
+function sha256Hex(data) {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+function signVod(sts, host, params, body, method = 'GET') {
+  const amzDate = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+  const dateStamp = amzDate.slice(0, 8);
+  const query = Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&');
+  const canonicalQuery = Object.entries(params)
+    .map(([k, v]) => [encodeURIComponent(k), encodeURIComponent(String(v))])
+    .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+    .map(([k, v]) => `${k}=${v}`)
+    .join('&');
+  const headers = { 'x-amz-date': amzDate, 'x-amz-security-token': sts.session_token };
+  const bodyStr = body ? JSON.stringify(body) : '';
+  const payloadHash = sha256Hex(bodyStr);
+  if (body) headers['x-amz-content-sha256'] = payloadHash;
+  const signedHeaders = Object.keys(headers).sort();
+  const canonicalHeaders = signedHeaders.map((k) => `${k}:${headers[k]}\n`).join('');
+  const canonicalRequest = [method.toUpperCase(), '/', canonicalQuery, canonicalHeaders, signedHeaders.join(';'), payloadHash].join('\n');
+  const scope = `${dateStamp}/ap-singapore-1/vod/aws4_request`;
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256Hex(canonicalRequest)].join('\n');
+  let key = hmacSha256(`AWS4${sts.secret_access_key}`, dateStamp);
+  key = hmacSha256(key, 'ap-singapore-1');
+  key = hmacSha256(key, 'vod');
+  key = hmacSha256(key, 'aws4_request');
+  const signature = crypto.createHmac('sha256', key).update(stringToSign).digest('hex');
+  headers.Authorization = `AWS4-HMAC-SHA256 Credential=${sts.access_key_id}/${scope}, SignedHeaders=${signedHeaders.join(';')}, Signature=${signature}`;
+  return { headers, url: `https://${host}/?${query}`, bodyStr };
+}
+
+async function editApi(pathname, body, session) {
+  const { payload } = await request(`${EDIT_API}${pathname}`, {
+    method: 'POST',
+    headers: apiHeaders(pathname, { pf: '7', session }),
+    body: JSON.stringify(body),
+  });
+  assertSuccess(payload, `${EDIT_API}${pathname}`);
+  return payload;
+}
+
+export async function getWorkspace(session) {
+  const load = async () => {
+    const payload = await editApi('/cc/v1/workspace/get_user_workspaces', { count: 20, cursor: '' }, session);
+    return payload.data?.workspace_infos?.[0] ?? null;
+  };
+  let info = await load();
+  if (!info) {
+    try {
+      const response = await fetch(`${CAPCUT_WEB}/my-edit`, {
+        headers: { cookie: session, 'user-agent': UA, accept: 'text/html,application/xhtml+xml' },
+        redirect: 'follow',
+      });
+      const html = await response.text();
+      const match = /<script id="__GTW_USER_WORKSPACES__"[^>]*>([\s\S]*?)<\/script>/.exec(html);
+      if (match) {
+        const outer = JSON.parse(match[1]);
+        const inner = JSON.parse(outer.__userWorkspaces);
+        info = inner?.data?.workspace_infos?.[0] ?? null;
+      }
+    } catch {}
+  }
+  if (!info) {
+    await sleep(1500);
+    info = await load();
+  }
+  if (!info) throw new CapcutError('Akun tidak punya workspace', { code: 'NO_WORKSPACE' });
+  return { workspaceId: String(info.workspace_id), spaceId: String(info.space_id ?? '0'), raw: info };
+}
+
+function probeMedia(file) {
+  const ext = path.extname(file).toLowerCase();
+  const image = ['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(ext);
+  let width = 0;
+  let height = 0;
+  let durationUs = 0;
+  try {
+    const out = execFileSync('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0',
+      '-show_entries', 'stream=width,height:format=duration',
+      '-of', 'json', file,
+    ], { encoding: 'utf8' });
+    const probe = JSON.parse(out);
+    width = probe.streams?.[0]?.width ?? 0;
+    height = probe.streams?.[0]?.height ?? 0;
+    const duration = Number(probe.format?.duration);
+    if (Number.isFinite(duration)) durationUs = Math.round(duration * 1e6);
+  } catch {}
+  return { image, width, height, durationUs, size: fs.statSync(file).size };
+}
+
+export async function uploadAsset(file, { session, workspaceId, fileType, vodType } = {}) {
+  if (!session) throw new CapcutError('Sesi wajib diisi', { code: 'INVALID_INPUT' });
+  if (!workspaceId) throw new CapcutError('workspaceId wajib diisi', { code: 'INVALID_INPUT' });
+  if (!fs.existsSync(file)) throw new CapcutError(`File tidak ditemukan: ${file}`, { code: 'FILE_NOT_FOUND' });
+  const buffer = fs.readFileSync(file);
+  const md5 = crypto.createHash('md5').update(buffer).digest('hex');
+  const crc = crc32(buffer).toString(16).toLowerCase().padStart(8, '0');
+  const ext = path.extname(file).toLowerCase() || (fileType === 'image' ? '.jpg' : '.mp4');
+  const type = fileType ?? (['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(ext) ? 'image' : 'video');
+  const name = path.basename(file);
+
+  const prepare = await editApi('/lv/v1/asset/prepare_upload_cloud', {
+    space_id: '0',
+    workspace_id: workspaceId,
+    md5,
+    size: buffer.length,
+    file_type: type,
+    flags: 0,
+    is_web_user: true,
+  }, session);
+  const data = prepare.data;
+  const sts = data.security_token;
+  const applyQuery = {
+    Action: 'ApplyUploadInner',
+    Version: '2020-11-19',
+    SpaceName: data.service_id,
+    FileSize: buffer.length,
+    FileType: vodType ?? type,
+    FileName: name,
+  };
+  const applied = await (await fetch(signVod(sts, data.upload_domain, applyQuery).url, {
+    headers: signVod(sts, data.upload_domain, applyQuery).headers,
+  })).json();
+  const node = applied?.Result?.InnerUploadAddress?.UploadNodes?.[0];
+  if (!node) throw new CapcutError('ApplyUploadInner gagal', { code: 'UPLOAD_ERROR', body: applied });
+  const store = node.StoreInfos[0];
+  const tos = `https://${node.UploadHost}`;
+  const encodedUser = encodeURIComponent(String(data.everphoto_user_id));
+  const evercloud = {
+    'X-Evercloud-Upload-Id': data.upload_id,
+    'X-Evercloud-Upload-Md5': md5,
+    'X-Evercloud-Upload-Space': data.service_id,
+  };
+  let response = await fetch(`${tos}/upload/v1/${store.StoreUri}?uploadmode=part&phase=init`, {
+    method: 'POST',
+    headers: { Authorization: store.Auth, 'X-Storage-U': encodedUser, ...evercloud },
+  });
+  const uploadId = (await response.json())?.data?.uploadid;
+  if (!uploadId) throw new CapcutError('Inisialisasi upload gagal', { code: 'UPLOAD_ERROR' });
+  response = await fetch(`${tos}/upload/v1/${store.StoreUri}?uploadid=${uploadId}&part_number=1&phase=transfer`, {
+    method: 'POST',
+    headers: {
+      Authorization: store.Auth,
+      'X-Storage-U': encodedUser,
+      'Content-CRC32': crc,
+      'content-type': 'application/octet-stream',
+      'X-Evercloud-Part-Num': '1',
+      'X-Evercloud-Part-Size': String(buffer.length),
+      'X-Evercloud-Part-Offset': '0',
+      ...evercloud,
+    },
+    body: buffer,
+  });
+  if (response.status !== 200) throw new CapcutError('Transfer part gagal', { code: 'UPLOAD_ERROR', status: response.status, body: await response.text() });
+  response = await fetch(`${tos}/upload/v1/${store.StoreUri}?uploadmode=part&phase=finish&uploadid=${uploadId}&size=${buffer.length}`, {
+    method: 'POST',
+    headers: { Authorization: store.Auth, 'X-Storage-U': encodedUser, 'content-type': 'application/json', ...evercloud },
+    body: `1:${crc}`,
+  });
+  if (response.status !== 200) throw new CapcutError('Finalisasi upload gagal', { code: 'UPLOAD_ERROR', status: response.status, body: await response.text() });
+
+  const commitBody = { SessionKey: node.SessionKey, Functions: [] };
+  const commitSigned = signVod(sts, data.upload_domain, {
+    Action: 'CommitUploadInner',
+    Version: '2020-11-19',
+    SpaceName: data.service_id,
+  }, commitBody, 'POST');
+  const committed = await (await fetch(commitSigned.url, {
+    method: 'POST',
+    headers: { ...commitSigned.headers, 'content-type': 'application/json' },
+    body: commitSigned.bodyStr,
+  })).json();
+  const result = committed?.Result?.Results?.[0];
+  if (!result) throw new CapcutError('CommitUploadInner gagal', { code: 'UPLOAD_ERROR', body: committed });
+
+  const media = probeMedia(file);
+  const vm = result.VideoMeta ?? {};
+  const im = result.ImageMeta ?? {};
+  const meta = {
+    vid: result.Vid ?? null,
+    md5,
+    size: buffer.length,
+    width: vm.Width ?? im.Width ?? media.width,
+    height: vm.Height ?? im.Height ?? media.height,
+    duration: type === 'image' ? 0 : Math.max(1, Math.round(vm.Duration ?? media.duration ?? 0)),
+    bitrate: vm.Bitrate ?? 0,
+    format: vm.Format ?? type,
+    uri: vm.Uri ?? im.Uri ?? result.Uri,
+    file_type: type,
+  };
+  const asset = {
+    size: buffer.length,
+    workspace_id: String(workspaceId),
+    filename: name,
+    upload_id: data.upload_id,
+    if_image_async_resize: true,
+    file_type: type,
+    folder_id: '-1',
+    space_id: '0',
+    meta: JSON.stringify(meta),
+    md5,
+    uri: meta.uri,
+    width: meta.width,
+    height: meta.height,
+    duration: meta.duration,
+  };
+  const created = await editApi('/lv/v1/asset/create_cloud_asset', {
+    everphoto_id: data.everphoto_user_id,
+    asset,
+    is_web_user: true,
+  }, session);
+  const cloudAsset = created.data?.cloud_asset;
+  if (!cloudAsset?.asset_id) throw new CapcutError('create_cloud_asset gagal', { code: 'ASSET_ERROR', body: created });
+  return {
+    file,
+    name,
+    md5,
+    size: buffer.length,
+    ext,
+    type,
+    path: `/${md5}${ext}`,
+    width: meta.width,
+    height: meta.height,
+    durationUs: media.durationUs,
+    assetId: String(cloudAsset.asset_id),
+    uri: cloudAsset.uri ?? meta.uri,
+    vid: result.Vid ?? cloudAsset.vid ?? null,
+    cloudAsset,
+  };
+}
+
+function buildTemplateMeta(draft, owner) {
+  const now = Date.now();
+  const canvas = draft.canvas_config ?? { width: 1080, height: 1920 };
+  const main = draft.tracks?.find((t) => t.type === 'video' && (t.segments?.length ?? 0) > 0);
+  return {
+    draft: {
+      id: draft.id,
+      name: draft.name ?? 'template',
+      type: 0,
+      duration: draft.duration,
+      updateTime: now,
+      size: JSON.stringify(draft).length,
+      segmentCount: main?.segments?.length ?? 0,
+      version: SDK_VERSION_WEB,
+      platformSupport: 'browser',
+      isMainTrackEmpty: false,
+      isScriptTemplate: false,
+      renderIndexTrackMode: false,
+      canvasInfo: {
+        width: canvas.width,
+        height: canvas.height,
+        sizeUnit: 'px',
+        pageInfoList: [{ width: canvas.width, height: canvas.height, sizeUnit: 'px' }],
+      },
+      coverUrl: 'cover.jpg',
+      cover: 'cover.jpg',
+      graphicInfo: { isUseInCn: false, isBatch: false },
+    },
+    uploadSource: { owner, platform: 'browser', systemVersion: 'node', appVersion: APPVR, createTime: now },
+    createSource: { owner, platform: 'browser', systemVersion: 'node', appVersion: APPVR, createTime: now },
+  };
+}
+
+async function saveDraft(draft, assets, workspaceId, session, owner) {
+  const packageKey = draft.id;
+  const meta = buildTemplateMeta(draft, owner);
+  const packageAssets = assets.map((asset) => ({
+    md5: asset.md5,
+    size: asset.size,
+    source_path: asset.path,
+    meta: '{"visible":true}',
+  }));
+  const deviceId = `${Date.now()}${Math.floor(1e5 * Math.random())}`;
+  const payload = await editApi('/lv/v1/editor/video_draft/save', {
+    workspace_id: workspaceId,
+    package_type: 2,
+    package_key: packageKey,
+    base_package_id: '0',
+    template_data: JSON.stringify(draft),
+    template_meta: JSON.stringify(meta),
+    is_cover_change: false,
+    cover_image_content: '',
+    package_assets: packageAssets,
+    render_mutable_list: [],
+    render_segment_list: [],
+    device_id: deviceId,
+  }, session);
+  const packageId = payload.data?.package_id;
+  if (!packageId) throw new CapcutError('Gagal menyimpan draft', { code: 'SAVE_ERROR', body: payload });
+  return { packageId: String(packageId), draftId: draft.id, packageKey, meta, packageAssets };
+}
+
+function cencDecrypt(buffer, keyBase64) {
+  const key = Buffer.from(keyBase64, 'base64');
+  const u32 = (o) => buffer.readUInt32BE(o);
+  const boxAt = (o) => {
+    const size = u32(o);
+    return { size, type: buffer.toString('latin1', o + 4, o + 8), body: o + 8, end: o + size };
+  };
+  const children = (o, e) => {
+    const list = [];
+    let p = o;
+    while (p + 8 <= e) {
+      const box = boxAt(p);
+      if (box.size < 8) break;
+      list.push(box);
+      p = box.end;
+    }
+    return list;
+  };
+  const findBox = (o, e, type) => children(o, e).find((box) => box.type === type);
+  const findPath = (o, e, types) => {
+    let cursor = { body: o, end: e };
+    for (const type of types) {
+      const box = findBox(cursor.body, cursor.end, type);
+      if (!box) return null;
+      cursor = box;
+    }
+    return cursor;
+  };
+  const out = Buffer.from(buffer);
+  const moov = findBox(0, buffer.length, 'moov');
+  if (!moov) return out;
+  for (const trak of children(moov.body, moov.end).filter((box) => box.type === 'trak')) {
+    const stbl = findPath(trak.body, trak.end, ['mdia', 'minf', 'stbl']);
+    if (!stbl) continue;
+    const stsd = findBox(stbl.body, stbl.end, 'stsd');
+    if (!stsd) continue;
+    const entry = boxAt(stsd.body + 8);
+    if (!['encv', 'enca'].includes(entry.type)) continue;
+    const childStart = entry.body + (entry.type === 'encv' ? 78 : 28);
+    const schi = findPath(childStart, entry.end, ['sinf', 'schi']);
+    const tenc = schi ? findBox(schi.body, schi.end, 'tenc') : null;
+    if (!tenc) continue;
+    const version = buffer[tenc.body];
+    const base = tenc.body + 4 + (version > 0 ? 3 : 2);
+    const ivSize = buffer[base + 1];
+    const senc = findBox(stbl.body, stbl.end, 'senc');
+    if (!senc) continue;
+    const flags = buffer.readUIntBE(senc.body + 1, 3);
+    const count = u32(senc.body + 4);
+    let cursor = senc.body + 8;
+    const infos = [];
+    for (let i = 0; i < count; i += 1) {
+      const iv = Buffer.from(buffer.subarray(cursor, cursor + ivSize));
+      cursor += ivSize;
+      let subs = null;
+      if (flags & 2) {
+        const total = buffer.readUInt16BE(cursor);
+        cursor += 2;
+        subs = [];
+        for (let j = 0; j < total; j += 1) {
+          subs.push({ clear: buffer.readUInt16BE(cursor), enc: buffer.readUInt32BE(cursor + 2) });
+          cursor += 6;
+        }
+      }
+      infos.push({ iv, subs });
+    }
+    const stsz = findBox(stbl.body, stbl.end, 'stsz');
+    const fixedSize = u32(stsz.body + 4);
+    const sampleCount = u32(stsz.body + 8);
+    const sizes = [];
+    for (let i = 0; i < sampleCount; i += 1) sizes.push(fixedSize === 0 ? u32(stsz.body + 12 + 4 * i) : fixedSize);
+    const stco = findBox(stbl.body, stbl.end, 'stco');
+    const chunkCount = u32(stco.body + 4);
+    const chunkOffsets = [];
+    for (let i = 0; i < chunkCount; i += 1) chunkOffsets.push(u32(stco.body + 8 + 4 * i));
+    const stsc = findBox(stbl.body, stbl.end, 'stsc');
+    const runCount = u32(stsc.body + 4);
+    const runs = [];
+    for (let i = 0; i < runCount; i += 1) {
+      const o = stsc.body + 8 + 12 * i;
+      runs.push({ first: u32(o), per: u32(o + 4) });
+    }
+    const offsets = [];
+    let sample = 0;
+    for (let chunk = 0; chunk < chunkCount; chunk += 1) {
+      let per = runs[0].per;
+      for (const run of runs) if (chunk + 1 >= run.first) per = run.per;
+      let offset = chunkOffsets[chunk];
+      for (let k = 0; k < per && sample < sampleCount; k += 1) {
+        offsets[sample] = offset;
+        offset += sizes[sample];
+        sample += 1;
+      }
+    }
+    for (let i = 0; i < sampleCount; i += 1) {
+      const info = infos[i];
+      if (!info) continue;
+      let decipher;
+      try {
+        decipher = crypto.createDecipheriv('aes-256-ctr', key, Buffer.concat([info.iv, Buffer.alloc(16 - info.iv.length)]));
+      } catch {
+        continue;
+      }
+      const offset = offsets[i];
+      if (info.subs?.length) {
+        let position = offset;
+        for (const sub of info.subs) {
+          position += sub.clear;
+          if (sub.enc > 0) {
+            const decrypted = decipher.update(out.subarray(position, position + sub.enc));
+            decrypted.copy(out, position);
+            position += sub.enc;
+          }
+        }
+      } else {
+        const decrypted = decipher.update(out.subarray(offset, offset + sizes[i]));
+        decrypted.copy(out, offset);
+      }
+    }
+  }
+  let index = out.indexOf(Buffer.from('encv'));
+  if (index >= 0) out.write('avc1', index, 'latin1');
+  index = out.indexOf(Buffer.from('enca'));
+  if (index >= 0) out.write('mp4a', index, 'latin1');
+  return out;
+}
+
+async function audioPeak(file) {
+  return new Promise((resolve) => {
+    const child = spawn('ffmpeg', ['-hide_banner', '-i', file, '-af', 'volumedetect', '-f', 'null', '-'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', () => resolve(-Infinity));
+    child.on('close', () => {
+      const match = /max_volume:\s*(-?[\d.]+)\s*dB/.exec(stderr);
+      resolve(match ? Number(match[1]) : -Infinity);
+    });
+  });
+}
+
+function templateAudioFiles(draft, entries) {
+  const files = new Map();
+  const pool = entries.filter((entry) => /^\/?(audio|audios)\//.test(entry.name) && !entry.name.endsWith('/'));
+  const used = new Set();
+  const audios = draft.materials?.audios ?? [];
+  for (const material of audios) {
+    const wanted = String(material.path ?? '').replace(/^\/+/, '');
+    let match = pool.find((entry) => entry.name.replace(/^\/+/, '') === wanted);
+    if (!match) {
+      const base = path.basename(wanted);
+      match = pool.find((entry) => path.basename(entry.name) === base);
+    }
+    if (match) {
+      files.set(material.id, match);
+      used.add(match.name);
+    }
+  }
+  const rest = pool.filter((entry) => !used.has(entry.name));
+  for (const material of audios) {
+    if (files.has(material.id) || rest.length === 0) continue;
+    files.set(material.id, rest.shift());
+  }
+  return files;
+}
+
+async function postProcessCloud(videoFile, draft, entries, output, workDir, options = {}) {
+  const fileById = options.needAudio === false ? new Map() : templateAudioFiles(draft, entries);
+  const clips = [];
+  for (const track of draft.tracks ?? []) {
+    if (track.type !== 'audio') continue;
+    for (const segment of track.segments ?? []) {
+      const entry = fileById.get(segment.material_id);
+      if (!entry || !segment.target_timerange) continue;
+      const file = path.join(workDir, `audio-${clips.length}${path.extname(entry.name) || '.m4a'}`);
+      fs.writeFileSync(file, entry.data);
+      const material = (draft.materials?.audios ?? []).find((item) => item.id === segment.material_id);
+      const speed = Number(draft.materials?.speeds?.find((item) => item.id === segment.speed)?.speed ?? 1) || 1;
+      clips.push({
+        file,
+        startMs: Math.max(0, Math.round((segment.target_timerange.start ?? 0) / 1000)),
+        volume: Number(segment.volume ?? 1),
+        speed,
+      });
+    }
+  }
+  const videoFilter = options.removeWatermark
+    ? `delogo=x=${Math.round(options.width * 0.822)}:y=${Math.round(options.height * 0.0688)}:w=${Math.round(options.width * 0.1667)}:h=${Math.round(options.height * 0.0359)}`
+    : null;
+  if (clips.length === 0 && !videoFilter) return { muxed: false, clips: 0, cleaned: false };
+  const args = ['-i', videoFile];
+  for (const clip of clips) args.push('-i', clip.file);
+  const filters = [];
+  const labels = [];
+  clips.forEach((clip, index) => {
+    const chain = [];
+    if (clip.speed !== 1) chain.push(`atempo=${Math.min(2, Math.max(0.5, clip.speed)).toFixed(3)}`);
+    if (clip.startMs > 0) chain.push(`adelay=${clip.startMs}:all=1`);
+    if (Number.isFinite(clip.volume) && clip.volume !== 1) chain.push(`volume=${clip.volume}`);
+    filters.push(`[${index + 1}:a]${chain.length ? chain.join(',') : 'anull'}[a${index}]`);
+    labels.push(`[a${index}]`);
+  });
+  if (clips.length > 0) filters.push(`${labels.join('')}amix=inputs=${clips.length}:duration=longest:normalize=0,alimiter=limit=0.95[aout]`);
+  if (videoFilter) filters.push(`[0:v]${videoFilter}[vout]`);
+  args.push('-filter_complex', filters.join(';'));
+  args.push('-map', videoFilter ? '[vout]' : '0:v:0');
+  if (clips.length > 0) args.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '192k');
+  else args.push('-c:a', 'copy');
+  args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-shortest', output);
+  await runFfmpeg(args);
+  return { muxed: clips.length > 0, clips: clips.length, cleaned: Boolean(videoFilter) };
+}
+
+export function planMediaSlots(draft, entries, mediaFiles) {
+  if (!draft || !Array.isArray(draft.tracks)) {
+    throw new CapcutError('Draft tidak valid', { code: 'INVALID_DRAFT' });
+  }
+  if (!Array.isArray(mediaFiles) || mediaFiles.length === 0) {
+    throw new CapcutError('Minimal satu file media wajib diisi', { code: 'INVALID_INPUT' });
+  }
+  const mainTrack = draft.tracks.find((t) => t.type === 'video' && (t.segments?.length ?? 0) > 0);
+  if (!mainTrack) throw new CapcutError('Template tidak punya segmen video', { code: 'NO_VIDEO_SEGMENTS' });
+  const videoById = new Map((draft.materials?.videos ?? []).map((v) => [v.id, v]));
+  const coverByMaterial = new Map();
+  const zipPaths = new Set();
+  const zipNames = new Set();
+  for (const entry of entries ?? []) {
+    const match = /(?:^|\/)covers\/([^/]+)\.(?:jpe?g|png|webp)$/i.exec(entry.name);
+    if (match) coverByMaterial.set(match[1], entry);
+    const clean = entry.name.replace(/^\/+/, '');
+    zipPaths.add(clean);
+    zipNames.add(path.basename(clean));
+  }
+  const groups = new Map();
+  for (const track of draft.tracks) {
+    if (track.type !== 'video') continue;
+    for (const segment of track.segments ?? []) {
+      const material = videoById.get(segment.material_id);
+      const wanted = String(material?.path ?? '').replace(/^\/+/, '');
+      const local = wanted.startsWith('/');
+      const packaged = zipPaths.has(wanted) || (wanted !== '' && zipNames.has(path.basename(wanted)));
+      if (!local && packaged) continue;
+      const cover = coverByMaterial.get(segment.material_id);
+      const key = cover
+        ? `cover:${crypto.createHash('md5').update(cover.data).digest('hex')}`
+        : `slot:${segment.material_id}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(segment);
+    }
+  }
+  const ordered = [...groups.values()]
+    .map((segments) => ({
+      segments,
+      start: Math.min(...segments.map((segment) => segment.target_timerange?.start ?? 0)),
+    }))
+    .sort((a, b) => a.start - b.start);
+  const plan = [];
+  ordered.forEach((group, index) => {
+    const media = mediaFiles[index % mediaFiles.length];
+    for (const segment of group.segments) plan.push({ segment, media });
+  });
+  return plan;
+}
+
+export async function renderCloudTemplate(templateId, mediaFiles, options = {}) {
+  const session = options.session;
+  if (!session) throw new CapcutError('Sesi wajib diisi untuk cloud render', { code: 'INVALID_INPUT' });
+  if (!Array.isArray(mediaFiles) || mediaFiles.length === 0) {
+    throw new CapcutError('Minimal satu file media wajib diisi', { code: 'INVALID_INPUT' });
+  }
+  for (const file of mediaFiles) {
+    if (!fs.existsSync(file)) throw new CapcutError(`File tidak ditemukan: ${file}`, { code: 'FILE_NOT_FOUND' });
+  }
+  const output = options.output ?? path.join(os.tmpdir(), `capcut-cloud-${Date.now()}.mp4`);
+  const { workspaceId, spaceId } = await getWorkspace(session);
+  const { draft, zip } = await getTemplateDraft(templateId, { session });
+  const entries = unzip(zip);
+  const updated = JSON.parse(JSON.stringify(draft));
+  const audioSource = {
+    tracks: updated.tracks.filter((t) => t.type === 'audio'),
+    materials: {
+      audios: JSON.parse(JSON.stringify(updated.materials?.audios ?? [])),
+      speeds: JSON.parse(JSON.stringify(updated.materials?.speeds ?? [])),
+      audio_fades: JSON.parse(JSON.stringify(updated.materials?.audio_fades ?? [])),
+      audio_effects: JSON.parse(JSON.stringify(updated.materials?.audio_effects ?? [])),
+    },
+  };
+  const videoById = new Map((updated.materials?.videos ?? []).map((v) => [v.id, v]));
+  const plan = planMediaSlots(updated, entries, mediaFiles);
+
+  const uploads = [];
+  const uploadedByMd5 = new Map();
+  for (const file of mediaFiles) {
+    const buffer = fs.readFileSync(file);
+    const md5 = crypto.createHash('md5').update(buffer).digest('hex');
+    if (uploadedByMd5.has(md5)) continue;
+    const asset = await uploadAsset(file, { session, workspaceId });
+    uploadedByMd5.set(md5, asset);
+    uploads.push(asset);
+  }
+
+  const usedSegments = new Set(plan.map((item) => item.segment.id));
+  const attached = new Set();
+  for (const track of updated.tracks) {
+    if (track.type !== 'video') continue;
+    for (const segment of track.segments ?? []) {
+      if (usedSegments.has(segment.id)) continue;
+      const material = videoById.get(segment.material_id);
+      if (!material || attached.has(material.id)) continue;
+      const wanted = String(material.path ?? '').replace(/^\/+/, '');
+      if (!wanted) continue;
+      const entry = entries.find((item) => item.name.replace(/^\/+/, '') === wanted)
+        ?? entries.find((item) => path.basename(item.name) === path.basename(wanted));
+      if (!entry) continue;
+      const md5 = crypto.createHash('md5').update(entry.data).digest('hex');
+      let asset = uploadedByMd5.get(md5);
+      if (!asset) {
+        const ext = path.extname(entry.name) || (material.type === 'photo' ? '.jpg' : '.mp4');
+        const tempFile = path.join(os.tmpdir(), `capcut-media-${md5}${ext}`);
+        fs.writeFileSync(tempFile, entry.data);
+        try {
+          asset = await uploadAsset(tempFile, { session, workspaceId });
+        } finally {
+          fs.rmSync(tempFile, { force: true });
+        }
+        uploadedByMd5.set(md5, asset);
+        uploads.push(asset);
+      }
+      attached.add(material.id);
+      material.path = asset.path;
+      material.md5 = asset.md5;
+      material.size = asset.size;
+      material.type = asset.type === 'image' ? 'photo' : 'video';
+      material.duration = material.duration || asset.durationUs;
+      material.extra_info = JSON.stringify({ md5: asset.md5, size: asset.size });
+    }
+  }
+
+  const mapping = [];
+  for (const { segment, media } of plan) {
+    const md5 = crypto.createHash('md5').update(fs.readFileSync(media)).digest('hex');
+    const asset = uploadedByMd5.get(md5);
+    const material = videoById.get(segment.material_id);
+    const durationUs = segment.target_timerange?.duration ?? segment.source_timerange?.duration ?? asset.durationUs;
+    if (material) {
+      material.path = asset.path;
+      material.md5 = asset.md5;
+      material.size = asset.size;
+      material.type = asset.type === 'image' ? 'photo' : 'video';
+      material.duration = asset.durationUs || durationUs;
+      material.width = asset.width || material.width;
+      material.height = asset.height || material.height;
+      material.extra_info = JSON.stringify({ md5: asset.md5, size: asset.size });
+    }
+    segment.source_timerange = { start: 0, duration: durationUs };
+    if (options.fillFrame !== false && asset.type === 'image' && segment.clip?.scale) {
+      const box = updated.canvas_config ?? { width: 1080, height: 1920 };
+      const imageRatio = (material?.width || asset.width) / (material?.height || asset.height);
+      const canvasRatio = box.width / box.height;
+      const offset = segment.clip.transform ?? { x: 0, y: 0 };
+      if (imageRatio > 0 && canvasRatio > 0 && Math.abs(offset.x ?? 0) < 1e-6 && Math.abs(offset.y ?? 0) < 1e-6) {
+        const factor = Math.max(imageRatio / canvasRatio, canvasRatio / imageRatio);
+        if (factor > 1.0001) {
+          segment.clip.scale.x = Number((segment.clip.scale.x * factor).toFixed(4));
+          segment.clip.scale.y = Number((segment.clip.scale.y * factor).toFixed(4));
+        }
+      }
+    }
+    mapping.push({ segmentId: segment.id, media, assetId: asset.assetId, durationUs });
+  }
+
+  if (options.keepTemplateAudio !== true) {
+    updated.tracks = updated.tracks.filter((t) => t.type !== 'audio');
+    for (const key of ['audios', 'audio_effects', 'audio_fades', 'audio_balances', 'beats']) {
+      if (Array.isArray(updated.materials?.[key])) updated.materials[key] = [];
+    }
+  }
+  if (options.stripExtras === true) {
+    updated.tracks = updated.tracks.filter((t) => t.type === 'video');
+    const keep = new Set(['videos']);
+    for (const key of Object.keys(updated.materials ?? {})) {
+      if (!keep.has(key)) updated.materials[key] = [];
+    }
+  }
+  for (const [key, list] of Object.entries(updated.materials ?? {})) {
+    if (key === 'videos' || !Array.isArray(list)) continue;
+    for (const item of list) {
+      if (item && typeof item.path === 'string' && item.path.startsWith('/')) item.path = '';
+    }
+  }
+  updated.id = crypto.randomUUID();
+  const uid = options.uid ?? (await accountInfo(session)).userId;
+  const saved = await saveDraft(updated, uploads, workspaceId, session, String(uid));
+  const canvas = updated.canvas_config ?? { width: 720, height: 1280 };
+  const durationSec = Math.max(1, Math.round(updated.duration / 1e6));
+  const definition = options.definition ?? (canvas.height >= 1080 ? '1080p' : '720p');
+  const body = {
+    app_version: APPVR,
+    sdk_version: SDK_VERSION_RENDER,
+    type: 0,
+    region: options.region ?? 'DE',
+    app_id: Number(AID),
+    width: canvas.width,
+    height: canvas.height,
+    fps: updated.fps ?? 30,
+    format: 'mp4',
+    quality: 1,
+    definition,
+    duration: durationSec,
+    video_name: options.videoName ?? `capcut_${Date.now()}`,
+    draft_id: updated.id,
+    package_id: saved.packageId,
+    video_id: crypto.randomUUID(),
+    uid,
+    submit_id: `${Date.now()}_${Math.random()}`,
+    extra: JSON.stringify({
+      filmGeneratedBy: updated.id,
+      uploadSource: { owner: uid, platform: 'browser', systemVersion: 'node', appVersion: APPVR, createTime: Date.now() },
+      packageType: 0,
+      packageTransferedFrom: 0,
+      packageScriptInfo: {},
+      packageSmartToolsInfo: {},
+      templateId: '',
+      videoTypeList: '',
+    }),
+    is_unify_task: false,
+    custom_info: JSON.stringify({ user: { user_unique_id: String(uid), user_id: String(uid), user_is_login: true }, header: { app_id: Number(AID), app_version: APPVR, platform: 'web', language: 'en-US', region: options.region ?? 'DE' } }),
+    from_workspace_id: workspaceId,
+    to_workspace_id: workspaceId,
+    force_export: false,
+    local_path_to_md5: {},
+    extra_render_config: JSON.stringify({
+      global_setting: { enable_rtl_text_render: true, directionLevel: 0, effectAbBoolConfig: {}, effectAbIntConfig: {}, effectAbFloatConfig: {}, effectAbStringConfig: {} },
+    }),
+    cc_web_version: 1,
+    enable_cover: false,
+    cover_image_file_id: '',
+    cover_draft_file_id: '',
+  };
+  let created = null;
+  let taskId = null;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    created = await editApi('/lv/v1/render_task/create', body, session);
+    taskId = created.data?.task_id;
+    if (taskId && String(taskId) !== '0') break;
+    if (!created.data?.miss_materials) break;
+    await sleep(5000);
+  }
+  if (!taskId || String(taskId) === '0') {
+    throw new CapcutError('Gagal membuat render task', { code: 'RENDER_CREATE_ERROR', body: created });
+  }
+
+  const deadline = Date.now() + (options.timeoutMs ?? 600000);
+  let task = null;
+  while (Date.now() < deadline) {
+    await sleep(options.intervalMs ?? 3500);
+    const polled = await editApi('/lv/v1/render_task/batch_get', {
+      task_ids: [String(taskId)],
+      need_task_info: true,
+      need_media_info: true,
+    }, session);
+    task = polled.data?.render_task?.[String(taskId)] ?? null;
+    if (task && Number(task.status) !== 0) break;
+  }
+  if (!task) throw new CapcutError('Render task tidak ditemukan', { code: 'RENDER_TIMEOUT' });
+  if (Number(task.status) !== 1) {
+    throw new CapcutError(`Render gagal: ${task.render_ret_code ?? task.task_err_code ?? task.status}`, {
+      code: 'RENDER_ERROR',
+      body: task,
+    });
+  }
+  const videoMeta = task.render_task_media_meta?.VideoMeta;
+  const downloadUrl = videoMeta?.Asset?.AssetMeta?.DownLoadUrl
+    ?? videoMeta?.VideoInfo?.find((v) => v.Type === 'origin')?.PrimaryUrl
+    ?? videoMeta?.VideoInfo?.find((v) => v.PrimaryUrl)?.PrimaryUrl
+    ?? task.video_url;
+  if (!downloadUrl) throw new CapcutError('URL hasil render tidak ditemukan', { code: 'NO_RENDER_URL', body: task });
+  const response = await fetch(downloadUrl, { headers: { 'user-agent': UA } });
+  if (!response.ok) throw new CapcutError('Gagal mengunduh hasil render', { code: 'DOWNLOAD_ERROR', status: response.status, url: downloadUrl });
+  let buffer = Buffer.from(await response.arrayBuffer());
+  let decrypted = false;
+  const key = videoMeta?.Asset?.AssetMeta?.Key;
+  if (key && buffer.includes(Buffer.from('encv'))) {
+    buffer = cencDecrypt(buffer, key);
+    decrypted = true;
+  }
+  fs.writeFileSync(output, buffer);
+  let audioMuxed = false;
+  let audioClips = 0;
+  let watermarkRemoved = false;
+  if (!decrypted) {
+    const peak = await audioPeak(output);
+    const needAudio = options.muxAudio !== false && Number.isFinite(peak) && peak < -50;
+    const removeWatermark = options.removeWatermark === true;
+    if (needAudio || removeWatermark) {
+      const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capcut-post-'));
+      const merged = path.join(workDir, 'merged.mp4');
+      try {
+        const result = await postProcessCloud(output, audioSource, entries, merged, workDir, {
+          needAudio,
+          removeWatermark,
+          width: canvas.width,
+          height: canvas.height,
+        });
+        if (fs.existsSync(merged) && fs.statSync(merged).size > 0) {
+          fs.copyFileSync(merged, output);
+          audioMuxed = result.muxed;
+          audioClips = result.clips;
+          watermarkRemoved = result.cleaned;
+        }
+      } finally {
+        try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+      }
+    }
+  }
+  return {
+    output,
+    audioMuxed,
+    audioClips,
+    watermarkRemoved,
+    templateId: String(templateId),
+    taskId: String(taskId),
+    fileId: String(task.file_id ?? ''),
+    size: buffer.length,
+    durationSec,
+    canvas,
+    definition,
+    decrypted,
+    segmentCount: mapping.length,
+    mapping,
+    uploads: uploads.map((a) => ({ name: a.name, md5: a.md5, size: a.size, type: a.type, assetId: a.assetId, path: a.path })),
+    workspace: { workspaceId, spaceId },
+    packageId: saved.packageId,
+    task,
+  };
+}
+
+export default {
+  CapcutError,
+  xor5hex,
+  webSign,
+  sendCode,
+  register,
+  login,
+  accountInfo,
+  createTempInbox,
+  waitForCode,
+  registerWithTempMail,
+  normalizeUser,
+  normalizeTemplate,
+  searchTemplates,
+  getTemplate,
+  fetchTemplateDetail,
+  downloadTemplate,
+  unzip,
+  parseTemplateZip,
+  getTemplateDraft,
+  useTemplate,
+  applyMediaToDraft,
+  renderTemplate,
+  getWorkspace,
+  uploadAsset,
+  planMediaSlots,
+  renderCloudTemplate,
+};
