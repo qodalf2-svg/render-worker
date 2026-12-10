@@ -1,0 +1,722 @@
+#!/usr/bin/env node
+// GitHub Actions Alight Motion Preset Worker
+// Modes (via PAYLOAD_B64 JSON):
+//   action: "inspect" -> inspects preset slots/audio/canvas, writes /tmp/job/render_meta.json
+//   action: "render"  -> renders preset to /tmp/job/<outputName>, writes /tmp/job/render_meta.json
+
+import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import path from 'node:path'
+import { createRequire } from 'node:module'
+import { execFileSync } from 'node:child_process'
+
+const require = createRequire(import.meta.url)
+
+const WORKDIR = '/tmp/job'
+const AM_PRESET_URL = 'https://am.zervida.my.id/runtime/preset.html?mode=simple'
+const AM_PRESETS_API = 'https://am.zervida.my.id/api/presets'
+const BROWSER_TIMEOUT = 25 * 60 * 1000
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
+function whichBin(name) {
+  try {
+    return execFileSync('which', [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null
+  } catch {
+    return null
+  }
+}
+
+function findChromeExecutable() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    whichBin('google-chrome'),
+    whichBin('chromium'),
+    whichBin('chromium-browser')
+  ].filter(Boolean)
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p
+  }
+  return null
+}
+
+function loadPlaywright() {
+  const candidates = [
+    process.env.PLAYWRIGHT_DIR ? path.join(process.env.PLAYWRIGHT_DIR, 'node_modules', 'playwright-core') : '',
+    '/tmp/pw-am/node_modules/playwright-core',
+    'playwright-core'
+  ].filter(Boolean)
+  for (const modPath of candidates) {
+    try {
+      return require(modPath)
+    } catch {
+      // try next
+    }
+  }
+  throw new Error('playwright-core tidak ditemukan di runner.')
+}
+
+function probeMedia(filePath) {
+  const ffprobe = whichBin('ffprobe')
+  if (!ffprobe || !fs.existsSync(filePath)) return null
+  try {
+    const out = execFileSync(ffprobe, [
+      '-v', 'error',
+      '-show_entries', 'format=format_name,duration:stream=codec_type,codec_name,width,height',
+      '-of', 'json',
+      filePath
+    ], { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 })
+    const parsed = JSON.parse(out)
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : []
+    const vStream = streams.find((s) => s.codec_type === 'video') || null
+    const aStream = streams.find((s) => s.codec_type === 'audio') || null
+    return {
+      formatName: String(parsed?.format?.format_name || ''),
+      durationSec: Number(parsed?.format?.duration || 0) || 0,
+      hasVideo: Boolean(vStream),
+      videoCodec: vStream?.codec_name || '',
+      width: Number(vStream?.width || 0) || 0,
+      height: Number(vStream?.height || 0) || 0,
+      hasAudio: Boolean(aStream),
+      audioCodec: aStream?.codec_name || ''
+    }
+  } catch {
+    return null
+  }
+}
+
+function normalizeImageForWebGL(srcPath, idx) {
+  const ffmpeg = whichBin('ffmpeg')
+  const ext = path.extname(srcPath).toLowerCase()
+  const stat = fs.statSync(srcPath)
+  const needsConvert = ext === '.webp' || ext === '.heic' || ext === '.avif' || stat.size > 2.5 * 1024 * 1024
+  if (!ffmpeg || !needsConvert) {
+    return { filePath: srcPath, mime: ext === '.png' ? 'image/png' : 'image/jpeg' }
+  }
+  const outPath = path.join(WORKDIR, `norm_photo_${idx}.jpg`)
+  try {
+    execFileSync(ffmpeg, [
+      '-y', '-i', srcPath,
+      '-vf', "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease",
+      '-q:v', '3',
+      outPath
+    ], { stdio: 'pipe', maxBuffer: 4 * 1024 * 1024 })
+    if (fs.existsSync(outPath) && fs.statSync(outPath).size > 512) {
+      return { filePath: outPath, mime: 'image/jpeg' }
+    }
+  } catch {
+    // fallback to original
+  }
+  return { filePath: srcPath, mime: ext === '.png' ? 'image/png' : 'image/jpeg' }
+}
+
+async function resolvePresetInput(rawInput, presetFile = null) {
+  if (presetFile) {
+    const absFile = path.isAbsolute(presetFile) ? presetFile : path.join(WORKDIR, presetFile)
+    if (!fs.existsSync(absFile)) throw new Error(`File XML preset tidak ditemukan: ${presetFile}`)
+    const xmlText = await fsp.readFile(absFile, 'utf8')
+    return { resolved: xmlText, matchedName: path.basename(presetFile) }
+  }
+
+  const input = String(rawInput || '').trim()
+  if (!input) throw new Error('Preset tidak boleh kosong.')
+
+  if (
+    /^https?:\/\//i.test(input) ||
+    input.startsWith('/') ||
+    input.startsWith('<?xml') ||
+    input.startsWith('<scene')
+  ) {
+    return { resolved: input, matchedName: null }
+  }
+
+  try {
+    const res = await fetch(AM_PRESETS_API, { signal: AbortSignal.timeout(15000) })
+    if (res.ok) {
+      const data = await res.json().catch(() => null)
+      const list = Array.isArray(data?.presets) ? data.presets.map((p) => p?.name).filter(Boolean) : []
+      if (list.length) {
+        const lower = input.toLowerCase()
+        const lowerNoExt = lower.replace(/\.xml$/i, '')
+
+        const exact = list.find((n) => n.toLowerCase() === lower || n.toLowerCase() === `${lowerNoExt}.xml`)
+        if (exact) return { resolved: `/preset/${encodeURIComponent(exact)}`, matchedName: exact }
+
+        const stripped = (s) => s.toLowerCase().replace(/\.xml$/i, '').replace(/[^a-z0-9]+/g, ' ').trim()
+        const targetNorm = stripped(input)
+        if (targetNorm) {
+          const normExact = list.find((n) => stripped(n) === targetNorm)
+          if (normExact) return { resolved: `/preset/${encodeURIComponent(normExact)}`, matchedName: normExact }
+
+          const partial = list.find((n) => n.toLowerCase().includes(lowerNoExt) || stripped(n).includes(targetNorm))
+          if (partial) return { resolved: `/preset/${encodeURIComponent(partial)}`, matchedName: partial }
+        }
+      }
+    }
+  } catch {
+    // fallback below
+  }
+
+  if (/\.xml$/i.test(input)) {
+    return { resolved: `/preset/${encodeURIComponent(input)}`, matchedName: input }
+  }
+  return { resolved: input, matchedName: null }
+}
+
+async function launchBrowser() {
+  const { chromium } = loadPlaywright()
+  const executablePath = findChromeExecutable()
+  console.log(`[AM] Launching Chromium (${executablePath || 'playwright-bundled'})`)
+  const launchOpts = {
+    headless: true,
+    timeout: BROWSER_TIMEOUT,
+    ignoreDefaultArgs: ['--mute-audio'],
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-features=Translate,BackForwardCache',
+      '--use-gl=angle',
+      '--use-angle=swiftshader',
+      '--enable-webgl',
+      '--ignore-gpu-blocklist',
+      '--disable-frame-rate-limit',
+      '--autoplay-policy=no-user-gesture-required'
+    ]
+  }
+  if (executablePath) launchOpts.executablePath = executablePath
+  return chromium.launch(launchOpts)
+}
+
+async function openAMPage(browser, { captureAudioPath = null, inspectOnly = false, targetPreset = '' } = {}) {
+  const page = await browser.newPage({
+    viewport: inspectOnly ? { width: 640, height: 640 } : { width: 720, height: 1280 }
+  })
+  page.setDefaultTimeout(BROWSER_TIMEOUT)
+
+  const capturedAudio = { path: null, url: null, contentType: null, armed: false }
+  const isTargetBeraksi = /beraksi/i.test(String(targetPreset || ''))
+
+  page.on('response', async (res) => {
+    try {
+      if (!capturedAudio.armed) return
+      const url = res.url()
+      if (!isTargetBeraksi && /\/preset\/beraksi\.(mp3|m4a|wav|ogg|aac)/i.test(url)) return
+      const ct = String(res.headers()['content-type'] || '').toLowerCase()
+      const looksAudio = ct.startsWith('audio/') || /\.(mp3|m4a|wav|ogg|aac)(\?|$)/i.test(url)
+      if (!looksAudio || res.status() < 200 || res.status() >= 300) return
+      capturedAudio.url = url
+      capturedAudio.contentType = ct
+      if (captureAudioPath) {
+        const body = await res.body().catch(() => null)
+        if (body && body.length > 512) {
+          await fsp.writeFile(captureAudioPath, body)
+          capturedAudio.path = captureAudioPath
+          console.log(`[AM] Captured preset audio (${body.length} bytes) from ${url}`)
+        }
+      }
+    } catch {
+      // ignore response capture error
+    }
+  })
+
+  await page.goto(AM_PRESET_URL, {
+    waitUntil: 'domcontentloaded',
+    timeout: BROWSER_TIMEOUT
+  })
+
+  await page.waitForFunction(() => typeof window.AM !== 'undefined', null, {
+    timeout: 60000
+  })
+
+  await page.evaluate((isInspect) => {
+    try {
+      if (typeof window.AM?.stopDefaultLoad === 'function') {
+        window.AM.stopDefaultLoad()
+      }
+      const aq = document.getElementById('autoQuality')
+      if (aq) {
+        aq.checked = false
+        aq.dispatchEvent(new Event('change', { bubbles: true }))
+      }
+      const q = document.getElementById('quality')
+      if (q) {
+        q.value = '96'
+        q.dispatchEvent(new Event('change', { bubbles: true }))
+      }
+      if (isInspect && typeof window.AM?.setEffectsEnabled === 'function') {
+        window.AM.setEffectsEnabled(false)
+      }
+    } catch {}
+  }, inspectOnly)
+
+  capturedAudio.armed = true
+
+  await page.exposeFunction('__amNodeLog', (line) => {
+    const s = String(line || '')
+    if (/\[(IMPORT|SCENE|AUDIO|EXPORT)\]/i.test(s)) {
+      console.log(s)
+    }
+  })
+
+  await page.evaluate(() => {
+    try {
+      window.AM?.onLog?.((msg) => {
+        window.__amNodeLog?.(typeof msg === 'string' ? msg : JSON.stringify(msg))
+      })
+    } catch {}
+  })
+
+  return { page, capturedAudio }
+}
+
+async function loadAndInspect(page, resolvedPreset, capturedAudio) {
+  await page.evaluate(async (presetVal) => {
+    const AM = window.AM
+    if (typeof AM.loadPreset === 'function') {
+      return await AM.loadPreset(presetVal)
+    }
+    if (typeof AM.load === 'function') {
+      return await AM.load(presetVal)
+    }
+    throw new Error('API loadPreset tidak ditemukan.')
+  }, resolvedPreset)
+
+  await sleep(1800)
+
+  const info = await page.evaluate(() => {
+    const AM = window.AM
+    const state = typeof AM.getState === 'function' ? AM.getState() : {}
+
+    let slots = []
+    try {
+      if (typeof AM.getMediaSlots === 'function') slots = AM.getMediaSlots()
+      else if (typeof AM.getSlots === 'function') slots = AM.getSlots()
+      else if (Array.isArray(AM.mediaSlots)) slots = AM.mediaSlots
+    } catch {}
+
+    const actualSlots = Array.isArray(slots)
+      ? slots
+      : Array.isArray(slots?.slots)
+        ? slots.slots
+        : []
+
+    let audioTracks = []
+    try {
+      if (typeof AM.getAudioTracks === 'function') {
+        const t = AM.getAudioTracks()
+        if (Array.isArray(t)) audioTracks = t
+      }
+    } catch {}
+
+    let layerCount = 0
+    try {
+      if (typeof AM.getLayers === 'function') {
+        const layers = AM.getLayers()
+        if (Array.isArray(layers)) layerCount = layers.length
+      }
+    } catch {}
+
+    const stateHasAudio = Boolean(
+      state?.hasAudio ||
+      AM.audio ||
+      AM.audioUrl ||
+      AM.bgm ||
+      AM.preset?.audio ||
+      AM.preset?.bgm ||
+      (typeof AM.hasAudio === 'function' && AM.hasAudio())
+    )
+
+    return {
+      title: String(state?.title || ''),
+      width: Number(state?.width || 0) || 0,
+      height: Number(state?.height || 0) || 0,
+      durationMs: Number(state?.durationMs || 0) || 0,
+      fps: Number(state?.fps || 30) || 30,
+      layerCount,
+      totalSlots: actualSlots.length,
+      slots: actualSlots.map((s, idx) => ({
+        index: typeof s?.index === 'number' ? s.index : idx,
+        name: String(s?.name || `slot_${idx + 1}`),
+        type: String(s?.type || 'image')
+      })),
+      stateHasAudio,
+      audioTracksCount: audioTracks.length
+    }
+  })
+
+  const hasAudio = Boolean(info.stateHasAudio || capturedAudio.url)
+  return {
+    ...info,
+    hasAudio,
+    capturedAudioUrl: capturedAudio.url || null
+  }
+}
+
+function finalizeVideoWithFfmpeg({ rawVideoPath, outPath, customAudioPath, capturedAudioPath }) {
+  const ffmpeg = whichBin('ffmpeg')
+  const probe = probeMedia(rawVideoPath)
+  if (!ffmpeg || !probe) {
+    fs.copyFileSync(rawVideoPath, outPath)
+    return { audioFixApplied: false, probe }
+  }
+
+  const hasCustomAudio = Boolean(customAudioPath && fs.existsSync(customAudioPath))
+  const audioSource = hasCustomAudio
+    ? customAudioPath
+    : (!probe.hasAudio && capturedAudioPath && fs.existsSync(capturedAudioPath)
+      ? capturedAudioPath
+      : null)
+
+  const needsVideoTranscode = probe.videoCodec && probe.videoCodec !== 'h264'
+
+  if (audioSource) {
+    console.log(`[AM] Muxing audio via ffmpeg (${path.basename(audioSource)}, custom=${hasCustomAudio})`)
+    const args = [
+      '-y',
+      '-i', rawVideoPath,
+      '-i', audioSource,
+      '-map', '0:v:0',
+      '-map', '1:a:0',
+      ...(needsVideoTranscode
+        ? ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2']
+        : ['-c:v', 'copy']),
+      '-c:a', 'aac',
+      '-b:a', '192k',
+      '-shortest',
+      '-movflags', '+faststart',
+      outPath
+    ]
+    execFileSync(ffmpeg, args, { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 8 * 1024 * 1024 })
+    return { audioFixApplied: true, probe: probeMedia(outPath) }
+  }
+
+  if (needsVideoTranscode || !probe.formatName.includes('mp4')) {
+    console.log(`[AM] Normalizing output to WhatsApp MP4 (${probe.videoCodec}/${probe.formatName})`)
+    const args = [
+      '-y',
+      '-i', rawVideoPath,
+      '-c:v', needsVideoTranscode ? 'libx264' : 'copy',
+      ...(needsVideoTranscode ? ['-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2'] : []),
+      ...(probe.hasAudio ? ['-c:a', probe.audioCodec === 'aac' ? 'copy' : 'aac', '-b:a', '192k'] : ['-an']),
+      '-movflags', '+faststart',
+      outPath
+    ]
+    execFileSync(ffmpeg, args, { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 8 * 1024 * 1024 })
+    return { audioFixApplied: false, probe: probeMedia(outPath) }
+  }
+
+  try {
+    execFileSync(ffmpeg, [
+      '-y',
+      '-i', rawVideoPath,
+      '-c', 'copy',
+      '-movflags', '+faststart',
+      outPath
+    ], { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 8 * 1024 * 1024 })
+    return { audioFixApplied: false, probe: probeMedia(outPath) }
+  } catch {
+    fs.copyFileSync(rawVideoPath, outPath)
+    return { audioFixApplied: false, probe }
+  }
+}
+
+async function runInspect(cfg) {
+  const { resolved, matchedName } = await resolvePresetInput(cfg.preset, cfg.presetFile)
+  let browser = null
+  try {
+    browser = await launchBrowser()
+    const { page, capturedAudio } = await openAMPage(browser, {
+      inspectOnly: true,
+      targetPreset: matchedName || cfg.preset || ''
+    })
+    const info = await loadAndInspect(page, resolved, capturedAudio)
+    const meta = {
+      ok: true,
+      action: 'inspect',
+      preset: cfg.preset || matchedName || '',
+      resolvedPreset: cfg.presetFile ? null : resolved,
+      matchedName,
+      ...info
+    }
+    await fsp.writeFile(path.join(WORKDIR, 'render_meta.json'), JSON.stringify(meta, null, 2))
+    console.log('AM_INSPECT_OK:', JSON.stringify({ title: meta.title, totalSlots: meta.totalSlots, hasAudio: meta.hasAudio, width: meta.width, height: meta.height, durationMs: meta.durationMs }))
+  } finally {
+    if (browser) await browser.close().catch(() => {})
+  }
+}
+
+async function runRender(cfg) {
+  const startedAt = Date.now()
+  const outName = process.env.OUTPUT_NAME || cfg.outputName || 'output.mp4'
+  const outPath = path.join(WORKDIR, outName)
+  const rawVideoPath = path.join(WORKDIR, 'raw_output.mp4')
+  const capturedAudioPath = path.join(WORKDIR, 'preset_audio_captured.bin')
+
+  const fps = Math.max(15, Math.min(60, Number(cfg.fps || 30) || 30))
+  const allowedRes = [270, 360, 480, 720, 960, 1080]
+  const reqRes = Number(cfg.resolution || 0)
+  const resolution = allowedRes.includes(reqRes) ? reqRes : 720
+
+  const { resolved: resolvedPreset, matchedName } = cfg.presetFile
+    ? await resolvePresetInput(cfg.preset, cfg.presetFile)
+    : cfg.resolvedPreset
+      ? { resolved: cfg.resolvedPreset, matchedName: cfg.preset || null }
+      : await resolvePresetInput(cfg.preset, null)
+
+  let browser = null
+  try {
+    browser = await launchBrowser()
+    const { page, capturedAudio } = await openAMPage(browser, {
+      captureAudioPath: capturedAudioPath,
+      inspectOnly: false,
+      targetPreset: matchedName || cfg.preset || resolvedPreset
+    })
+
+    console.log(`[AM] Loading preset (${cfg.presetFile ? `XML file: ${cfg.presetFile}` : resolvedPreset})`)
+    const info = await loadAndInspect(page, resolvedPreset, capturedAudio)
+    console.log(`[AM] Loaded: title="${info.title}" slots=${info.totalSlots} ${info.width}x${info.height} hasAudio=${info.hasAudio}`)
+
+    const inputPhotos = Array.isArray(cfg.photos) ? cfg.photos : []
+    if (!inputPhotos.length && info.totalSlots > 0) {
+      throw new Error('Minimal 1 foto wajib diisi.')
+    }
+
+    const slotCount = info.totalSlots > 0 ? info.totalSlots : inputPhotos.length
+    const photoBySlot = new Map()
+    for (let i = 0; i < inputPhotos.length; i++) {
+      const p = inputPhotos[i]
+      const slotIdx = typeof p.index === 'number' ? p.index : i
+      photoBySlot.set(slotIdx, p)
+    }
+
+    const normalizedCache = new Map()
+    for (let i = 0; i < slotCount; i++) {
+      const slotMeta = info.slots?.[i]
+      const slotIdx = typeof slotMeta?.index === 'number' ? slotMeta.index : i
+      const photo = photoBySlot.get(slotIdx) || photoBySlot.get(i) || inputPhotos[i % inputPhotos.length]
+      const rawPhotoPath = path.isAbsolute(photo.file) ? photo.file : path.join(WORKDIR, photo.file)
+
+      let norm = normalizedCache.get(rawPhotoPath)
+      if (!norm) {
+        norm = normalizeImageForWebGL(rawPhotoPath, i)
+        normalizedCache.set(rawPhotoPath, norm)
+      }
+      const buf = await fsp.readFile(norm.filePath)
+      const mime = norm.mime || photo.mime || 'image/jpeg'
+      const dataUrl = `data:${mime};base64,${buf.toString('base64')}`
+
+      console.log(`[AM] Apply photo ${i + 1}/${slotCount} (slot ${slotIdx})`)
+      const applied = await page.evaluate(async ({ idx, url }) => {
+        const AM = window.AM
+        if (typeof AM.setMedia === 'function') {
+          await AM.setMedia(idx, url)
+          return { ok: true, method: 'setMedia' }
+        }
+        if (typeof AM.applyMedia === 'function') {
+          await AM.applyMedia(idx, url)
+          return { ok: true, method: 'applyMedia' }
+        }
+        throw new Error('API setMedia/applyMedia tidak ditemukan.')
+      }, { idx: slotIdx, url: dataUrl })
+
+      if (!applied?.ok) throw new Error(`Foto slot ${i + 1} gagal diterapkan.`)
+      await sleep(500)
+    }
+
+    let customAudioPath = null
+    if (cfg.audio?.file) {
+      customAudioPath = path.isAbsolute(cfg.audio.file)
+        ? cfg.audio.file
+        : path.join(WORKDIR, cfg.audio.file)
+      const audioBuf = await fsp.readFile(customAudioPath)
+      const audioMime = cfg.audio.mime || 'audio/mpeg'
+      const audioDataUrl = `data:${audioMime};base64,${audioBuf.toString('base64')}`
+
+      console.log(`[AM] Applying custom audio (${audioBuf.length} bytes, ${audioMime})`)
+      await page.evaluate(async (url) => {
+        const AM = window.AM
+        if (typeof AM.setAudio !== 'function') {
+          throw new Error('API setAudio tidak ditemukan.')
+        }
+        await AM.setAudio(url)
+      }, audioDataUrl)
+      await sleep(1000)
+    }
+
+    await sleep(800)
+
+    if (fs.existsSync(rawVideoPath)) fs.unlinkSync(rawVideoPath)
+    let writtenBytes = 0
+    await page.exposeFunction('__amWriteVideoChunk', (b64) => {
+      const chunk = Buffer.from(b64, 'base64')
+      fs.appendFileSync(rawVideoPath, chunk)
+      writtenBytes += chunk.length
+    })
+
+    await page.evaluate((targetRes) => {
+      try {
+        const sel = document.getElementById('expRes')
+        if (sel) {
+          sel.value = String(targetRes)
+          sel.dispatchEvent(new Event('change', { bubbles: true }))
+        }
+        const en = document.getElementById('exp-enabled')
+        if (en) {
+          en.checked = true
+          en.dispatchEvent(new Event('change', { bubbles: true }))
+        }
+        const fp = document.getElementById('exp-fragPrecision')
+        if (fp) {
+          fp.value = 'mediump'
+          fp.dispatchEvent(new Event('change', { bubbles: true }))
+        }
+      } catch {}
+    }, resolution)
+
+    console.log(`[AM] Starting renderVideo at ${resolution}p ${fps} FPS...`)
+    const progressTimer = setInterval(async () => {
+      try {
+        const prog = await page.evaluate(() => window.AM?.getRenderProgress?.())
+        if (prog) {
+          console.log(`[AM] Progress: frame ${prog.currentFrame || 0}/${prog.totalFrames || 0} (${prog.progressPct || 0}%)`)
+        }
+      } catch {}
+    }, 10000)
+
+    let renderMeta = null
+    try {
+      renderMeta = await page.evaluate(async ({ targetFps, targetRes }) => {
+        const AM = window.AM
+        const config = { fps: targetFps, resolution: targetRes }
+        let result
+        if (typeof AM.renderVideo === 'function') {
+          result = await AM.renderVideo(config)
+        } else if (typeof AM.render === 'function') {
+          result = await AM.render(config)
+        } else {
+          throw new Error('API renderVideo tidak ditemukan.')
+        }
+        if (!result) throw new Error('Renderer tidak mengembalikan video.')
+
+        async function writeUint8(u8) {
+          const CHUNK = 512 * 1024
+          for (let offset = 0; offset < u8.length; offset += CHUNK) {
+            const slice = u8.subarray(offset, Math.min(offset + CHUNK, u8.length))
+            let bin = ''
+            const SUB = 0x8000
+            for (let i = 0; i < slice.length; i += SUB) {
+              bin += String.fromCharCode.apply(null, slice.subarray(i, i + SUB))
+            }
+            await window.__amWriteVideoChunk(btoa(bin))
+          }
+          return u8.length
+        }
+
+        async function extractAndWrite(val) {
+          if (!val) return 0
+          if (val instanceof Blob) {
+            const ab = await val.arrayBuffer()
+            return await writeUint8(new Uint8Array(ab))
+          }
+          if (val instanceof ArrayBuffer) {
+            return await writeUint8(new Uint8Array(val))
+          }
+          if (val instanceof Uint8Array) {
+            return await writeUint8(val)
+          }
+          if (typeof val === 'string') {
+            if (val.startsWith('blob:') || val.startsWith('http://') || val.startsWith('https://')) {
+              const resp = await fetch(val)
+              const ab = await resp.arrayBuffer()
+              return await writeUint8(new Uint8Array(ab))
+            }
+            const clean = val.includes(',') ? val.split(',').pop() : val
+            const CHUNK = 768 * 1024
+            for (let i = 0; i < clean.length; i += CHUNK) {
+              await window.__amWriteVideoChunk(clean.slice(i, i + CHUNK))
+            }
+            return Math.floor((clean.length * 3) / 4)
+          }
+          if (Array.isArray(val)) {
+            return await writeUint8(new Uint8Array(val))
+          }
+          if (typeof val === 'object') {
+            for (const c of [val.blob, val.file, val.base64, val.data, val.video, val.buffer, val.output, val.bytes, val.url, val.objectUrl]) {
+              if (c) {
+                const n = await extractAndWrite(c)
+                if (n > 0) return n
+              }
+            }
+          }
+          return 0
+        }
+
+        const total = await extractAndWrite(result)
+        return {
+          total,
+          keys: typeof result === 'object' ? Object.keys(result) : []
+        }
+      }, { targetFps: fps, targetRes: resolution })
+    } finally {
+      clearInterval(progressTimer)
+    }
+
+    if (!fs.existsSync(rawVideoPath) || writtenBytes < 1024) {
+      throw new Error(`Video hasil render kosong (${writtenBytes} bytes, keys=${JSON.stringify(renderMeta?.keys || [])}).`)
+    }
+
+    console.log(`[AM] Raw video written: ${writtenBytes} bytes. Running ffmpeg finalize...`)
+    const { audioFixApplied, probe } = finalizeVideoWithFfmpeg({
+      rawVideoPath,
+      outPath,
+      customAudioPath,
+      capturedAudioPath: capturedAudio.path
+    })
+
+    const finalStat = await fsp.stat(outPath)
+    const meta = {
+      ok: true,
+      action: 'render',
+      bytes: finalStat.size,
+      fps,
+      resolution,
+      title: info.title || cfg.preset || '',
+      hasAudio: Boolean(probe?.hasAudio),
+      audioFixApplied,
+      durationSec: probe?.durationSec || 0,
+      width: probe?.width || info.width || 0,
+      height: probe?.height || info.height || 0,
+      totalSlots: slotCount,
+      elapsedMs: Date.now() - startedAt
+    }
+
+    await fsp.writeFile(path.join(WORKDIR, 'render_meta.json'), JSON.stringify(meta, null, 2))
+    console.log('AM_RENDER_OK:', JSON.stringify(meta))
+  } finally {
+    if (browser) await browser.close().catch(() => {})
+  }
+}
+
+async function main() {
+  const b64 = process.env.PAYLOAD_B64 || ''
+  if (!b64) throw new Error('PAYLOAD_B64 kosong.')
+  const cfg = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'))
+  const action = String(cfg.action || 'render').toLowerCase()
+  if (action === 'inspect') {
+    await runInspect(cfg)
+  } else {
+    await runRender(cfg)
+  }
+}
+
+main().catch((err) => {
+  console.error('[AM_WORKER_ERROR]', err?.stack || err?.message || String(err))
+  process.exit(1)
+})
