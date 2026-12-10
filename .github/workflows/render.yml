@@ -9,12 +9,12 @@ on:
         required: true
         type: string
       mode:
-        description: "Render mode: ffmpeg | exec | remotion"
+        description: "Render mode: ffmpeg | exec | remotion | capcut"
         required: true
         default: "ffmpeg"
         type: string
       payload_b64:
-        description: "Base64-encoded payload (JSON args for ffmpeg/remotion, shell script for exec)"
+        description: "Base64-encoded payload (JSON config/args or shell script)"
         required: true
         type: string
       output_name:
@@ -28,7 +28,7 @@ on:
         default: "false"
         type: string
       node_version:
-        description: "Node version for remotion mode"
+        description: "Node version for remotion/capcut mode"
         required: false
         default: "20"
         type: string
@@ -41,6 +41,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      - name: Checkout worker scripts
+        if: inputs.mode == 'capcut'
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts
+          sparse-checkout-cone-mode: false
+
       - name: Check runner specs & prepare workspace
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -66,8 +74,8 @@ jobs:
             ls -lh /tmp/job | tee -a /tmp/job.log
           fi
 
-      - name: Setup Node.js (Remotion mode)
-        if: inputs.mode == 'remotion'
+      - name: Setup Node.js
+        if: inputs.mode == 'remotion' || inputs.mode == 'capcut'
         uses: actions/setup-node@v4
         with:
           node-version: ${{ inputs.node_version || '20' }}
@@ -78,8 +86,10 @@ jobs:
           JOB_MODE: ${{ inputs.mode }}
           PAYLOAD_B64: ${{ inputs.payload_b64 }}
           OUTPUT_NAME: ${{ inputs.output_name }}
+          CAPCUT_SESSION: ${{ secrets.CAPCUT_SESSION }}
         run: |
           set -uo pipefail
+          REPO_DIR="$PWD"
           cd /tmp/job
           echo "=== Running mode: ${JOB_MODE} ===" | tee -a /tmp/job.log
 
@@ -92,6 +102,9 @@ jobs:
               const r = spawnSync("ffmpeg", args, { cwd: "/tmp/job", stdio: "inherit" });
               process.exit(r.status ?? 1);
             ' 2>&1 | tee -a /tmp/job.log
+            EXIT_CODE=${PIPESTATUS[0]}
+          elif [ "$JOB_MODE" = "capcut" ]; then
+            node "${REPO_DIR}/scripts/capcut-worker.mjs" 2>&1 | tee -a /tmp/job.log
             EXIT_CODE=${PIPESTATUS[0]}
           elif [ "$JOB_MODE" = "exec" ]; then
             echo "$PAYLOAD_B64" | base64 -d > /tmp/run_job.sh
@@ -148,6 +161,9 @@ jobs:
           fi
           if [ -f /tmp/job.log ]; then
             gh release upload "$TAG" /tmp/job.log -R "${GITHUB_REPOSITORY}" --clobber
+          fi
+          if [ -f /tmp/job/render_meta.json ]; then
+            gh release upload "$TAG" /tmp/job/render_meta.json -R "${GITHUB_REPOSITORY}" --clobber
           fi
           if [ -n "$OUTPUT_NAME" ] && [ -f "/tmp/job/${OUTPUT_NAME}" ]; then
             OUT_BASE="$(basename "$OUTPUT_NAME")"
