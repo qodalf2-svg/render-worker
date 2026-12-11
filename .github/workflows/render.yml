@@ -104,6 +104,7 @@ jobs:
       - name: Execute render job
         id: render
         env:
+          JOB_ID: ${{ inputs.job_id }}
           JOB_MODE: ${{ inputs.mode }}
           PAYLOAD_B64: ${{ inputs.payload_b64 }}
           OUTPUT_NAME: ${{ inputs.output_name }}
