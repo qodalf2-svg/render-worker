@@ -546,7 +546,10 @@ function finalizeVideoWithFfmpeg({ rawVideoPath, outPath, customAudioPath, captu
 // pure-Node parse first and only fall back to the browser when it fails.
 // Verified against a real AM 5.0 XML (scene 1080x1080, 60fps, 24s):
 //   <scene title width height totalTime fps>           -> canvas/duration/fps
-//   <media type="image/jpeg"|"video/mp4" ...>          -> one photo slot each
+//   <media type="image/jpeg" ...>                     -> one photo slot each
+//   <media type="video/mp4" ...>                      -> NOT a slot: embedded/
+//   background video, never filled by the user (in the Febry preset the
+//   video is a built-in clip, the 3 visible clips are the 3 images).
 //   <media type="audio/mpeg" ...> / <audio src=...>    -> preset has audio
 //   top-level <shape> elements                          -> layerCount proxy
 //   (AM XML has no <layer> tags; shapes are the layer-like elements.)
@@ -581,17 +584,18 @@ function parsePresetXmlFast(xmlText) {
     const a = parseXmlAttrs(m[0])
     const type = String(a.type || '').toLowerCase()
     if (type.startsWith('audio/')) { hasAudio = true; continue }
-    if (!type.startsWith('image/') && !type.startsWith('video/')) continue
+    // Video media is NOT a fillable slot — it stays as-is in the preset.
+    if (!type.startsWith('image/')) continue
     const uri = String(a.uri || a.filename || '')
     const name = String(a.filename || a.title || uri.split(':').pop() || '').trim()
     slots.push({
       index: slots.length,
       id: uri,
       name: name || `slot_${slots.length + 1}`,
-      type: type.startsWith('video/') ? 'video' : 'image'
+      type: 'image'
     })
   }
-  if (!slots.length) throw new Error('Tidak ada slot media (image/video) di XML.')
+  if (!slots.length) throw new Error('Tidak ada slot foto (image) di XML.')
   if (/<audio\b/i.test(text)) hasAudio = true
 
   // Layer proxy: top-level <shape> elements (2-space indented children of
