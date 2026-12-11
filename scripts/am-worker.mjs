@@ -653,11 +653,23 @@ async function runRender(cfg) {
     }, resolution)
 
     console.log(`[AM] Starting renderVideo at ${resolution}p ${fps} FPS...`)
+    const STALL_MS = 150000
+    let lastFrame = -1
+    let lastMoveAt = Date.now()
     const progressTimer = setInterval(async () => {
+      if (Date.now() - lastMoveAt > STALL_MS) {
+        console.error(`[AM_WORKER_ERROR] Render macet di frame ${lastFrame} lebih dari ${STALL_MS / 1000}s, dibatalkan.`)
+        process.exit(3)
+      }
       try {
-        const prog = await page.evaluate(() => window.AM?.getRenderProgress?.())
+        const prog = await Promise.race([
+          page.evaluate(() => window.AM?.getRenderProgress?.()),
+          new Promise((resolve) => setTimeout(() => resolve(null), 8000))
+        ])
         if (prog) {
-          console.log(`[AM] Progress: frame ${prog.currentFrame || 0}/${prog.totalFrames || 0} (${prog.progressPct || 0}%)`)
+          const cur = prog.currentFrame || 0
+          if (cur !== lastFrame) { lastFrame = cur; lastMoveAt = Date.now() }
+          console.log(`[AM] Progress: frame ${cur}/${prog.totalFrames || 0} (${prog.progressPct || 0}%)`)
         }
       } catch {}
     }, 10000)
