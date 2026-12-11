@@ -744,7 +744,12 @@ async function runRender(cfg) {
         if (prog) {
           const cur = prog.currentFrame || 0
           if (cur !== lastFrame) { lastFrame = cur; lastMoveAt = Date.now() }
-          console.log(`[AM] Progress: frame ${cur}/${prog.totalFrames || 0} (${prog.progressPct || 0}%)`)
+          console.log(`[AM] Progress: frame ${cur}/${prog.totalFrames || 0} (${prog.progressPct || 0}%) t+${Math.round((Date.now() - startedAt) / 1000)}s`)
+          try {
+            const heap = await Promise.race([page.evaluate(() => Math.round((performance.memory?.usedJSHeapSize || 0) / 1048576)), new Promise((r) => setTimeout(() => r(-1), 3000))])
+            const top = execFileSync('bash', ['-c', 'ps -eo pcpu,rss,comm --sort=-pcpu | head -5 | tr "\\n" ";"; echo; uptime'], { encoding: 'utf8' }).trim().replace(/\n/g, ' | ')
+            console.log(`[DIAG] jsHeap=${heap}MB ${top}`)
+          } catch {}
         }
       } catch {}
     }, 10000)
