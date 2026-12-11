@@ -251,9 +251,8 @@ async function launchBrowser() {
       '--disable-setuid-sandbox',
       '--disable-dev-shm-usage',
       '--disable-features=Translate,BackForwardCache',
-      ...(process.env.AM_GL_MODE === 'swiftshader'
-        ? ['--use-gl=angle', '--use-angle=swiftshader']
-        : ['--use-gl=angle', '--use-angle=gl-egl', '--enable-unsafe-swiftshader']),
+      '--use-gl=angle',
+      '--use-angle=swiftshader',
       '--enable-webgl',
       '--ignore-gpu-blocklist',
       '--disable-frame-rate-limit',
@@ -538,17 +537,22 @@ async function runInspect(cfg) {
   }
 }
 
-async function runRender(cfg) {
+const LADDER = [{ res: 720, fps: 30 }, { res: 480, fps: 24 }, { res: 360, fps: 15 }]
+const SLOW_BUDGET_S = 540
+
+async function runRender(cfg, level = 0) {
   const startedAt = Date.now()
   const outName = process.env.OUTPUT_NAME || cfg.outputName || 'output.mp4'
   const outPath = path.join(WORKDIR, outName)
   const rawVideoPath = path.join(WORKDIR, 'raw_output.mp4')
   const capturedAudioPath = path.join(WORKDIR, 'preset_audio_captured.bin')
 
-  const fps = Math.max(15, Math.min(60, Number(cfg.fps || 30) || 30))
+  const lad = LADDER[Math.min(level, LADDER.length - 1)]
+  const fps = Math.max(15, Math.min(60, Number(cfg.fps || 30) || 30, level ? lad.fps : 60))
   const allowedRes = [270, 360, 480, 720, 960, 1080]
   const reqRes = Number(cfg.resolution || 0)
-  const resolution = allowedRes.includes(reqRes) ? reqRes : 720
+  const resolution = Math.min(allowedRes.includes(reqRes) ? reqRes : 720, level ? lad.res : 1080)
+  if (level) console.log(`[AM] Mode hemat level ${level}: ${resolution}p @ ${fps}fps`)
 
   const { resolved: resolvedPreset, matchedName } = cfg.presetFile
     ? await resolvePresetInput(cfg.preset, cfg.presetFile)
@@ -725,6 +729,8 @@ async function runRender(cfg) {
     console.log(`[AM] Starting renderVideo at ${resolution}p ${fps} FPS...`)
     const STALL_MS = 75000
     let stalled = false
+    let slow = false
+    const renderT0 = Date.now()
     let lastFrame = -1
     let lastMoveAt = Date.now()
     const progressTimer = setInterval(async () => {
@@ -745,6 +751,14 @@ async function runRender(cfg) {
         if (prog) {
           const cur = prog.currentFrame || 0
           if (cur !== lastFrame) { lastFrame = cur; lastMoveAt = Date.now() }
+          const el = (Date.now() - renderT0) / 1000
+          const total = prog.totalFrames || 0
+          if (!slow && level < LADDER.length - 1 && el > 100 && cur > 0 && total > 0 && (el / cur) * total > SLOW_BUDGET_S) {
+            slow = true
+            console.error(`[AM] Render terlalu lambat (${cur}/${total} dalam ${Math.round(el)}s, proyeksi ${Math.round((el / cur) * total)}s), turun ke mode hemat.`)
+            browser.close().catch(() => {})
+            try { process.kill(browser.process?.()?.pid, 'SIGKILL') } catch {}
+          }
           console.log(`[AM] Progress: frame ${cur}/${prog.totalFrames || 0} (${prog.progressPct || 0}%) t+${Math.round((Date.now() - startedAt) / 1000)}s`)
           try {
             const heap = await Promise.race([page.evaluate(() => Math.round((performance.memory?.usedJSHeapSize || 0) / 1048576)), new Promise((r) => setTimeout(() => r(-1), 3000))])
@@ -830,6 +844,7 @@ async function runRender(cfg) {
         }
       }, { targetFps: fps, targetRes: resolution })
     } catch (e) {
+      if (slow) throw new Error('RENDER_SLOW')
       if (stalled) throw new Error('RENDER_STALLED')
       throw e
     } finally {
@@ -882,14 +897,16 @@ async function main() {
   if (action === 'inspect') {
     await runInspect(cfg)
   } else {
-    const MAX = 4
+    const MAX = 5
+    let level = 0
     for (let attempt = 1; attempt <= MAX; attempt++) {
       try {
         console.log(`[AM] Render attempt ${attempt}/${MAX}`)
-        await runRender(cfg)
+        await runRender(cfg, level)
         return
       } catch (e) {
-        if (e?.message !== 'RENDER_STALLED' || attempt === MAX) throw e
+        if (e?.message === 'RENDER_SLOW') level++
+        else if (e?.message !== 'RENDER_STALLED' || attempt === MAX) throw e
         console.error('[AM] Stall, mengulang render dari awal...')
       }
     }
