@@ -727,7 +727,11 @@ async function runInspect(cfg) {
 }
 
 const LADDER = [{ res: 720, fps: 30 }, { res: 480, fps: 24 }, { res: 360, fps: 15 }]
-const SLOW_BUDGET_S = 540
+// 720p renders of heavy presets legitimately take 30-60 min on the free
+// CPU runner; the old 540s budget downgraded them to 360p every time.
+// 3600s effectively disables the slow-downgrade — the workflow timeout
+// (120 min) is the real bound now.
+const SLOW_BUDGET_S = 3600
 // FIX 1080p stuck: 5 attempts x full re-render easily exceeds the 60-min
 // GitHub Actions timeout (a real 1080p run was cancelled at 60:00 on 2026-12-11).
 // 3 attempts is enough; the downgrade ladder still applies on RENDER_SLOW.
