@@ -823,6 +823,18 @@ async function runRender(cfg, level = 0) {
             try { process.kill(browser.process?.()?.pid, 'SIGKILL') } catch {}
           }
           console.log(`[AM] Progress: frame ${cur}/${prog.totalFrames || 0} (${prog.progressPct || 0}%) t+${Math.round((Date.now() - startedAt) / 1000)}s`)
+          // Realtime progress: tulis progress.json + upload ke release job,
+          // biar bot bisa nampilin frame X/Y secara live. Throttle ikut timer
+          // 10 detik ini; upload gagal di-ignore, jangan bikin render gagal.
+          try {
+            const jobId = process.env.JOB_ID
+            const repo = process.env.GITHUB_REPOSITORY
+            if (jobId && repo) {
+              const progJson = { frame: cur, total, pct: prog.progressPct || 0, elapsed: Math.round(el) }
+              fs.writeFileSync(path.join(WORKDIR, 'progress.json'), JSON.stringify(progJson))
+              execFileSync('gh', ['release', 'upload', `job-${jobId}`, path.join(WORKDIR, 'progress.json'), '-R', repo, '--clobber'], { stdio: 'ignore', timeout: 15000 })
+            }
+          } catch {}
           try {
             const heap = await Promise.race([page.evaluate(() => Math.round((performance.memory?.usedJSHeapSize || 0) / 1048576)), new Promise((r) => setTimeout(() => r(-1), 3000))])
             const top = execFileSync('bash', ['-c', 'ps -eo pcpu,rss,comm --sort=-pcpu | head -5 | tr "\\n" ";"; echo; uptime'], { encoding: 'utf8' }).trim().replace(/\n/g, ' | ')
