@@ -218,6 +218,13 @@ async function openAMPage(browser, { captureAudioPath = null, inspectOnly = fals
   const capturedAudio = { path: null, url: null, contentType: null, armed: false }
   const isTargetBeraksi = /beraksi/i.test(String(targetPreset || ''))
 
+  page.on('console', (m) => {
+    const t = m.type()
+    if (t === 'error' || t === 'warning') console.log(`[PAGE ${t}] ${String(m.text()).slice(0, 300)}`)
+  })
+  page.on('pageerror', (e) => console.log(`[PAGE pageerror] ${String(e?.message || e).slice(0, 300)}`))
+  page.on('crash', () => console.log('[PAGE crash] tab crashed'))
+
   page.on('response', async (res) => {
     try {
       if (!capturedAudio.armed) return
