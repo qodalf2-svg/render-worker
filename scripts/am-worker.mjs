@@ -251,8 +251,9 @@ async function launchBrowser() {
       '--disable-setuid-sandbox',
       '--disable-dev-shm-usage',
       '--disable-features=Translate,BackForwardCache',
-      '--use-gl=angle',
-      '--use-angle=swiftshader',
+      ...(process.env.AM_GL_MODE === 'swiftshader'
+        ? ['--use-gl=angle', '--use-angle=swiftshader']
+        : ['--use-gl=angle', '--use-angle=gl-egl', '--enable-unsafe-swiftshader']),
       '--enable-webgl',
       '--ignore-gpu-blocklist',
       '--disable-frame-rate-limit',
