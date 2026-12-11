@@ -1465,7 +1465,7 @@ async function postProcessCloud(videoFile, draft, entries, output, workDir, opti
     }
   }
   const videoFilter = options.removeWatermark
-    ? `delogo=x=${Math.round(options.width * 0.822)}:y=${Math.round(options.height * 0.0688)}:w=${Math.round(options.width * 0.1667)}:h=${Math.round(options.height * 0.0359)}`
+    ? `delogo=x=${Math.max(2, Math.round(options.width * 0.003))}:y=${Math.round(options.height * 0.895)}:w=${Math.round(options.width * 0.19)}:h=${Math.round(options.height * 0.05)}`
     : null;
   if (clips.length === 0 && !videoFilter) return { muxed: false, clips: 0, cleaned: false };
 
@@ -1882,6 +1882,27 @@ export async function renderCloudTemplate(templateId, mediaFiles, options = {}) 
       } finally {
         try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
       }
+    }
+  } else if (options.removeWatermark === true) {
+    // CENC-decrypted downloads skip the post-processing above, so run a
+    // delogo-only pass to remove the bottom-left CapCut watermark.
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capcut-post-'));
+    const merged = path.join(workDir, 'merged.mp4');
+    try {
+      const result = await postProcessCloud(output, audioSource, entries, merged, workDir, {
+        needAudio: false,
+        mixOriginalAudio: false,
+        removeWatermark: true,
+        width: canvas.width,
+        height: canvas.height,
+        durationUs: updated.duration,
+      });
+      if (fs.existsSync(merged) && fs.statSync(merged).size > 0) {
+        fs.copyFileSync(merged, output);
+        watermarkRemoved = result.cleaned;
+      }
+    } finally {
+      try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
     }
   }
   return {
