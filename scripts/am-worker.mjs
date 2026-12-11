@@ -184,6 +184,60 @@ async function resolvePresetInput(rawInput, presetFile = null) {
   return { resolved: input, matchedName: null }
 }
 
+
+const FAKE_AAC_INIT = `(() => {
+  const Native = window.AudioEncoder
+  const SIL = new Uint8Array([0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c])
+  const SR = { 96000: 0, 88200: 1, 64000: 2, 48000: 3, 44100: 4, 32000: 5, 24000: 6, 22050: 7, 16000: 8, 12000: 9, 11025: 10, 8000: 11 }
+  const isAac = (c) => /^mp4a/i.test(String((c && c.codec) || ''))
+  class FakeAac {
+    constructor(init) { this._o = init.output; this._e = init.error; this.state = 'unconfigured'; this.encodeQueueSize = 0; this._acc = 0; this._pos = 0; this._sent = false }
+    configure(c) {
+      this._c = c; this.state = 'configured'
+      const idx = SR[c.sampleRate] ?? 3
+      const v = (2 << 11) | (idx << 7) | ((c.numberOfChannels || 2) << 3)
+      this._asc = new Uint8Array([(v >> 8) & 255, v & 255])
+    }
+    encode(d) {
+      const sr = this._c.sampleRate || d.sampleRate
+      this._acc += d.numberOfFrames
+      try { d.close() } catch {}
+      while (this._acc >= 1024) {
+        this._acc -= 1024
+        const chunk = new EncodedAudioChunk({ type: 'key', timestamp: Math.round(this._pos * 1e6 / sr), duration: Math.round(1024 * 1e6 / sr), data: SIL })
+        this._pos += 1024
+        const meta = this._sent ? {} : { decoderConfig: { codec: this._c.codec, sampleRate: sr, numberOfChannels: this._c.numberOfChannels || 2, description: this._asc } }
+        this._sent = true
+        this._o(chunk, meta)
+      }
+      window.__fakeAacUsed = true
+    }
+    async flush() {}
+    reset() { this.state = 'unconfigured' }
+    close() { this.state = 'closed' }
+    addEventListener() {}
+    removeEventListener() {}
+  }
+  class Wrap {
+    constructor(init) { this._init = init; this._impl = null; this._pending = null }
+    _use(fake) { this._impl = fake ? new FakeAac(this._init) : new Native(this._init) }
+    configure(c) { this._use(isAac(c)); this._impl.configure(c) }
+    encode(d) { return this._impl.encode(d) }
+    flush() { return this._impl.flush() }
+    reset() { return this._impl && this._impl.reset() }
+    close() { return this._impl && this._impl.close() }
+    get state() { return this._impl ? this._impl.state : 'unconfigured' }
+    get encodeQueueSize() { return this._impl ? this._impl.encodeQueueSize : 0 }
+    addEventListener(...a) { this._impl && this._impl.addEventListener(...a) }
+    removeEventListener(...a) { this._impl && this._impl.removeEventListener(...a) }
+    static async isConfigSupported(c) {
+      if (isAac(c)) return { supported: true, config: c }
+      return Native.isConfigSupported(c)
+    }
+  }
+  if (Native) window.AudioEncoder = Wrap
+})()`
+
 async function launchBrowser() {
   const { chromium } = loadPlaywright()
   const executablePath = findChromeExecutable()
@@ -214,6 +268,7 @@ async function openAMPage(browser, { captureAudioPath = null, inspectOnly = fals
     viewport: inspectOnly ? { width: 640, height: 640 } : { width: 720, height: 1280 }
   })
   page.setDefaultTimeout(BROWSER_TIMEOUT)
+  if (!inspectOnly) await page.addInitScript(FAKE_AAC_INIT)
 
   const capturedAudio = { path: null, url: null, contentType: null, armed: false }
   const isTargetBeraksi = /beraksi/i.test(String(targetPreset || ''))
@@ -382,7 +437,7 @@ async function loadAndInspect(page, resolvedPreset, capturedAudio) {
   }
 }
 
-function finalizeVideoWithFfmpeg({ rawVideoPath, outPath, customAudioPath, capturedAudioPath }) {
+function finalizeVideoWithFfmpeg({ rawVideoPath, outPath, customAudioPath, capturedAudioPath, dropEmbeddedAudio = false }) {
   const ffmpeg = whichBin('ffmpeg')
   const probe = probeMedia(rawVideoPath)
   if (!ffmpeg || !probe) {
@@ -393,11 +448,18 @@ function finalizeVideoWithFfmpeg({ rawVideoPath, outPath, customAudioPath, captu
   const hasCustomAudio = Boolean(customAudioPath && fs.existsSync(customAudioPath))
   const audioSource = hasCustomAudio
     ? customAudioPath
-    : (!probe.hasAudio && capturedAudioPath && fs.existsSync(capturedAudioPath)
+    : ((!probe.hasAudio || dropEmbeddedAudio) && capturedAudioPath && fs.existsSync(capturedAudioPath)
       ? capturedAudioPath
       : null)
 
   const needsVideoTranscode = probe.videoCodec && probe.videoCodec !== 'h264'
+
+  if (dropEmbeddedAudio && !audioSource) {
+    console.log('[AM] Audio placeholder dibuang (tidak ada sumber audio asli)')
+    const args = ['-y', '-i', rawVideoPath, '-map', '0:v:0', '-c:v', needsVideoTranscode ? 'libx264' : 'copy', ...(needsVideoTranscode ? ['-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p'] : []), '-an', '-movflags', '+faststart', outPath]
+    execFileSync(ffmpeg, args, { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 8 * 1024 * 1024 })
+    return { audioFixApplied: false, probe: probeMedia(outPath) }
+  }
 
   if (audioSource) {
     console.log(`[AM] Muxing audio via ffmpeg (${path.basename(audioSource)}, custom=${hasCustomAudio})`)
@@ -772,12 +834,14 @@ async function runRender(cfg) {
       throw new Error(`Video hasil render kosong (${writtenBytes} bytes, keys=${JSON.stringify(renderMeta?.keys || [])}).`)
     }
 
+    const dropEmbeddedAudio = await page.evaluate(() => Boolean(window.__fakeAacUsed)).catch(() => false)
     console.log(`[AM] Raw video written: ${writtenBytes} bytes. Running ffmpeg finalize...`)
     const { audioFixApplied, probe } = finalizeVideoWithFfmpeg({
       rawVideoPath,
       outPath,
       customAudioPath,
-      capturedAudioPath: capturedAudio.path
+      capturedAudioPath: capturedAudio.path,
+      dropEmbeddedAudio
     })
 
     const finalStat = await fsp.stat(outPath)
