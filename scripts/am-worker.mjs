@@ -538,8 +538,167 @@ function finalizeVideoWithFfmpeg({ rawVideoPath, outPath, customAudioPath, captu
   }
 }
 
+// ---------- FAST XML INSPECT (no browser) ----------
+// FIX inspect hang: the browser path loads every preset in the full AM
+// runtime (Playwright + SwiftShader WebGL). On heavy presets (e.g. 60fps,
+// 24s, 314 effects) that hangs >15 min on a CPU-only runner. But the
+// preset XML itself already carries everything inspect needs, so try a
+// pure-Node parse first and only fall back to the browser when it fails.
+// Verified against a real AM 5.0 XML (scene 1080x1080, 60fps, 24s):
+//   <scene title width height totalTime fps>           -> canvas/duration/fps
+//   <media type="image/jpeg"|"video/mp4" ...>          -> one photo slot each
+//   <media type="audio/mpeg" ...> / <audio src=...>    -> preset has audio
+//   top-level <shape> elements                          -> layerCount proxy
+//   (AM XML has no <layer> tags; shapes are the layer-like elements.)
+const FAST_XML_MAX_BYTES = 20 * 1024 * 1024
+
+function parseXmlAttrs(tagStr) {
+  const attrs = {}
+  const re = /([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
+  let m
+  while ((m = re.exec(tagStr))) attrs[m[1]] = m[2] ?? m[3] ?? ''
+  return attrs
+}
+
+// Parse preset XML into the SAME info shape loadAndInspect() returns.
+// Throws when the XML is missing, invalid, or yields no usable data —
+// the caller treats that as "fall back to the browser path".
+function parsePresetXmlFast(xmlText) {
+  const text = String(xmlText || '').replace(/^\uFEFF/, '').trimStart()
+  if (!/<scene[\s>]/i.test(text)) throw new Error('Tag <scene> tidak ditemukan.')
+  const sceneMatch = text.match(/<scene\b[^>]*>/i)
+  if (!sceneMatch) throw new Error('Tag <scene> tidak ditemukan.')
+  const scene = parseXmlAttrs(sceneMatch[0])
+  const width = Number(scene.width || 0) || 0
+  const height = Number(scene.height || 0) || 0
+  const durationMs = Number(scene.totalTime || 0) || 0
+  if (!width || !height) throw new Error('Dimensi scene tidak valid.')
+  if (!durationMs) throw new Error('Durasi scene tidak valid.')
+
+  const slots = []
+  let hasAudio = false
+  for (const m of text.matchAll(/<media\b[^>]*\/?>/gi)) {
+    const a = parseXmlAttrs(m[0])
+    const type = String(a.type || '').toLowerCase()
+    if (type.startsWith('audio/')) { hasAudio = true; continue }
+    if (!type.startsWith('image/') && !type.startsWith('video/')) continue
+    const uri = String(a.uri || a.filename || '')
+    const name = String(a.filename || a.title || uri.split(':').pop() || '').trim()
+    slots.push({
+      index: slots.length,
+      id: uri,
+      name: name || `slot_${slots.length + 1}`,
+      type: type.startsWith('video/') ? 'video' : 'image'
+    })
+  }
+  if (!slots.length) throw new Error('Tidak ada slot media (image/video) di XML.')
+  if (/<audio\b/i.test(text)) hasAudio = true
+
+  // Layer proxy: top-level <shape> elements (2-space indented children of
+  // <scene>). Used by the plugin's heavy-preset cap (layerCount >= 30).
+  let layerCount = 0
+  for (const m of text.matchAll(/\n  <shape\b/gi)) layerCount++
+  if (!layerCount) layerCount = (text.match(/<shape\b/gi) || []).length
+
+  return {
+    title: String(scene.title || ''),
+    width,
+    height,
+    durationMs,
+    fps: Number(scene.fps || 30) || 30,
+    layerCount,
+    totalSlots: slots.length,
+    slots,
+    stateHasAudio: hasAudio,
+    audioTracksCount: hasAudio ? 1 : 0,
+    hasAudio,
+    capturedAudioUrl: null
+  }
+}
+
+// Obtain the preset XML text in Node, without a browser.
+// Returns null when the XML cannot be obtained (caller falls back).
+async function resolvePresetXmlText(resolved) {
+  const input = String(resolved || '').trim()
+  if (!input) return null
+  // Already raw XML (preset file case: resolvePresetInput returns the text).
+  if (input.startsWith('<?xml') || input.startsWith('<scene')) return input
+  if (!/^https?:\/\//i.test(input) && !input.startsWith('/preset/')) return null
+
+  const fetchText = async (url, timeoutMs = 30000) => {
+    const res = await fetch(url, {
+      headers: { 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36' },
+      signal: AbortSignal.timeout(timeoutMs)
+    })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const len = Number(res.headers.get('content-length') || 0)
+    if (len > FAST_XML_MAX_BYTES) throw new Error('XML preset terlalu besar.')
+    const buf = Buffer.from(await res.arrayBuffer())
+    if (buf.length > FAST_XML_MAX_BYTES) throw new Error('XML preset terlalu besar.')
+    return buf.toString('utf8').replace(/^\uFEFF/, '').trimStart()
+  }
+  const xmlFromJsonOrText = (body) => {
+    if (!body) return null
+    if (body.startsWith('{')) {
+      try {
+        const j = JSON.parse(body)
+        if (typeof j?.xml === 'string' && j.xml.trim()) return j.xml
+      } catch {}
+      return null
+    }
+    return /<scene[\s>]/i.test(body) ? body : null
+  }
+
+  const host = (() => { try { return new URL(input).hostname.toLowerCase() } catch { return '' } })()
+  // Alight share links: resolved by the zervida API (same endpoint the
+  // plugin uses for /api/project-xml).
+  if (host === 'alightcreative.com' || host.endsWith('.alightcreative.com') || host === 'alight.link' || host.endsWith('.alight.link')) {
+    const body = await fetchText(`${AM_PRESETS_API.replace('/api/presets', '')}/api/project-xml?url=${encodeURIComponent(input)}`)
+    return xmlFromJsonOrText(body)
+  }
+  // Google Drive XML links: zervida drive-xml endpoint.
+  if (host === 'drive.google.com' || host === 'docs.google.com' || host.endsWith('.drive.google.com')) {
+    const body = await fetchText(`${AM_PRESETS_API.replace('/api/presets', '')}/api/drive-xml?url=${encodeURIComponent(input)}`)
+    return xmlFromJsonOrText(body)
+  }
+  // Zervida preset path (/preset/<name>): fetch it from the zervida host.
+  if (input.startsWith('/preset/')) {
+    const body = await fetchText(`https://am.zervida.my.id${input}`)
+    return xmlFromJsonOrText(body)
+  }
+  // Direct XML URL: fetch it as-is.
+  if (/^https?:\/\//i.test(input)) {
+    const body = await fetchText(input)
+    return xmlFromJsonOrText(body)
+  }
+  return null
+}
+
 async function runInspect(cfg) {
   const { resolved, matchedName } = await resolvePresetInput(cfg.preset, cfg.presetFile)
+  // FAST PATH: parse the preset XML directly in Node — no browser launch,
+  // so heavy presets (60fps / hundreds of effects) inspect in seconds
+  // instead of hanging >15 min in the runtime. Any failure falls through
+  // to the browser path below, unchanged.
+  try {
+    const xmlText = await resolvePresetXmlText(resolved)
+    if (xmlText) {
+      const info = parsePresetXmlFast(xmlText)
+      const meta = {
+        ok: true,
+        action: 'inspect',
+        preset: cfg.preset || matchedName || '',
+        resolvedPreset: cfg.presetFile ? null : resolved,
+        matchedName,
+        ...info
+      }
+      await fsp.writeFile(path.join(WORKDIR, 'render_meta.json'), JSON.stringify(meta, null, 2))
+      console.log('AM_INSPECT_OK (fast xml):', JSON.stringify({ title: meta.title, totalSlots: meta.totalSlots, hasAudio: meta.hasAudio, width: meta.width, height: meta.height, durationMs: meta.durationMs }))
+      return
+    }
+  } catch (e) {
+    console.log('[AM] Fast XML inspect gagal, fallback ke browser:', e.message)
+  }
   let browser = null
   try {
     browser = await launchBrowser()
