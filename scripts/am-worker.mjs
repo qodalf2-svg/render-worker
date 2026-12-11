@@ -653,13 +653,19 @@ async function runRender(cfg) {
     }, resolution)
 
     console.log(`[AM] Starting renderVideo at ${resolution}p ${fps} FPS...`)
-    const STALL_MS = 150000
+    const STALL_MS = 75000
+    let stalled = false
     let lastFrame = -1
     let lastMoveAt = Date.now()
     const progressTimer = setInterval(async () => {
       if (Date.now() - lastMoveAt > STALL_MS) {
-        console.error(`[AM_WORKER_ERROR] Render macet di frame ${lastFrame} lebih dari ${STALL_MS / 1000}s, dibatalkan.`)
-        process.exit(3)
+        if (!stalled) {
+          stalled = true
+          console.error(`[AM] Render macet di frame ${lastFrame} > ${STALL_MS / 1000}s, restart browser.`)
+          browser.close().catch(() => {})
+          try { process.kill(browser.process?.()?.pid, 'SIGKILL') } catch {}
+        }
+        return
       }
       try {
         const prog = await Promise.race([
@@ -748,6 +754,9 @@ async function runRender(cfg) {
           keys: typeof result === 'object' ? Object.keys(result) : []
         }
       }, { targetFps: fps, targetRes: resolution })
+    } catch (e) {
+      if (stalled) throw new Error('RENDER_STALLED')
+      throw e
     } finally {
       clearInterval(progressTimer)
     }
@@ -796,7 +805,17 @@ async function main() {
   if (action === 'inspect') {
     await runInspect(cfg)
   } else {
-    await runRender(cfg)
+    const MAX = 4
+    for (let attempt = 1; attempt <= MAX; attempt++) {
+      try {
+        console.log(`[AM] Render attempt ${attempt}/${MAX}`)
+        await runRender(cfg)
+        return
+      } catch (e) {
+        if (e?.message !== 'RENDER_STALLED' || attempt === MAX) throw e
+        console.error('[AM] Stall, mengulang render dari awal...')
+      }
+    }
   }
 }
 
