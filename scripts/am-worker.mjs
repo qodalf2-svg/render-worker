@@ -91,6 +91,32 @@ function probeMedia(filePath) {
   }
 }
 
+// FIX black bars: crop photo to the preset canvas aspect (cover, center)
+// BEFORE: photo was passed as-is, AM fitted it with "contain" -> black bars
+// (letterbox) when photo aspect != slot/canvas aspect, e.g. landscape photo
+// in a 9:16 vertical slot. Now we centre-crop to canvas aspect first, so
+// the photo fully fills the frame, same as rendercc auto-crop.
+function coverCropToCanvas(srcPath, idx, canvasW, canvasH) {
+  const ffmpeg = whichBin('ffmpeg')
+  if (!ffmpeg || !canvasW || !canvasH) return { filePath: srcPath, cropped: false }
+  const ar = canvasW / canvasH
+  const outPath = path.join(WORKDIR, `cover_photo_${idx}.jpg`)
+  try {
+    execFileSync(ffmpeg, [
+      '-y', '-i', srcPath,
+      '-vf', `crop='if(gt(iw/ih,${ar}),ih*${ar},iw)':'if(gt(iw/ih,${ar}),ih,iw/${ar})'`,
+      '-q:v', '3',
+      outPath
+    ], { stdio: 'pipe', maxBuffer: 4 * 1024 * 1024 })
+    if (fs.existsSync(outPath) && fs.statSync(outPath).size > 512) {
+      return { filePath: outPath, cropped: true }
+    }
+  } catch {
+    // fallback to original (no crop)
+  }
+  return { filePath: srcPath, cropped: false }
+}
+
 function normalizeImageForWebGL(srcPath, idx) {
   const ffmpeg = whichBin('ffmpeg')
   const ext = path.extname(srcPath).toLowerCase()
@@ -539,6 +565,10 @@ async function runInspect(cfg) {
 
 const LADDER = [{ res: 720, fps: 30 }, { res: 480, fps: 24 }, { res: 360, fps: 15 }]
 const SLOW_BUDGET_S = 540
+// FIX 1080p stuck: 5 attempts x full re-render easily exceeds the 60-min
+// GitHub Actions timeout (a real 1080p run was cancelled at 60:00 on 2026-12-11).
+// 3 attempts is enough; the downgrade ladder still applies on RENDER_SLOW.
+const MAX_RENDER_ATTEMPTS = 3
 
 async function runRender(cfg, level = 0) {
   const startedAt = Date.now()
@@ -551,7 +581,18 @@ async function runRender(cfg, level = 0) {
   const fps = Math.max(15, Math.min(60, Number(cfg.fps || 30) || 30, level ? lad.fps : 60))
   const allowedRes = [270, 360, 480, 720, 960, 1080]
   const reqRes = Number(cfg.resolution || 0)
-  const resolution = Math.min(allowedRes.includes(reqRes) ? reqRes : 720, level ? lad.res : 1080)
+  let resolution = Math.min(allowedRes.includes(reqRes) ? reqRes : 720, level ? lad.res : 1080)
+  // FIX 1080p stuck: cap heavy presets to 720p BEFORE starting, instead of
+  // burning a full 1080p attempt and then stalling. Heavy = long or many layers.
+  // The cap is reported in meta (downgradedFrom) so the plugin can tell the user.
+  let downgradedFrom = 0
+  const heavyHint = (Number(cfg.durationMs || 0) >= 15000) || (Number(cfg.layerCount || 0) >= 30)
+  if (resolution === 1080 && heavyHint && level === 0) {
+    downgradedFrom = 1080
+    resolution = 720
+    console.log('[AM] 1080p terlalu berat untuk preset ini, turun ke 720p biar nggak stuck.')
+  }
+  if (level && resolution !== reqRes && !downgradedFrom) downgradedFrom = reqRes
   if (level) console.log(`[AM] Mode hemat level ${level}: ${resolution}p @ ${fps}fps`)
 
   const { resolved: resolvedPreset, matchedName } = cfg.presetFile
@@ -572,6 +613,14 @@ async function runRender(cfg, level = 0) {
     console.log(`[AM] Loading preset (${cfg.presetFile ? `XML file: ${cfg.presetFile}` : resolvedPreset})`)
     const info = await loadAndInspect(page, resolvedPreset, capturedAudio)
     console.log(`[AM] Loaded: title="${info.title}" slots=${info.totalSlots} ${info.width}x${info.height} hasAudio=${info.hasAudio}`)
+    // FIX 1080p stuck (post-inspect cap): preset duration/layers are only
+    // known after load. A long/heavy preset at 1080p on a CPU-only runner
+    // stalls and burns the 60-min Actions timeout, so cap to 720p now.
+    if (resolution === 1080 && level === 0 && ((Number(info.durationMs || 0) >= 15000) || (Number(info.layerCount || 0) >= 30))) {
+      downgradedFrom = 1080
+      resolution = 720
+      console.log('[AM] 1080p terlalu berat untuk preset ini (durasi/layer banyak), turun ke 720p biar nggak stuck.')
+    }
 
     const inputPhotos = Array.isArray(cfg.photos) ? cfg.photos : []
     if (!inputPhotos.length && info.totalSlots > 0) {
@@ -596,6 +645,15 @@ async function runRender(cfg, level = 0) {
       let norm = normalizedCache.get(rawPhotoPath)
       if (!norm) {
         norm = normalizeImageForWebGL(rawPhotoPath, i)
+        // FIX black bars: crop to preset canvas aspect (cover, centre) so
+        // the photo fully fills the slot frame instead of letterboxing.
+        const canvasW = Number(info.width || 0) || 720
+        const canvasH = Number(info.height || 0) || 1280
+        const cover = coverCropToCanvas(norm.filePath, i, canvasW, canvasH)
+        if (cover.cropped) {
+          console.log(`[AM] Foto slot ${slotIdx} di-crop ke aspek kanvas ${canvasW}x${canvasH} (cover, biar full frame, no black bar)`)
+          norm = { ...norm, filePath: cover.filePath }
+        }
         normalizedCache.set(rawPhotoPath, norm)
       }
       const buf = await fsp.readFile(norm.filePath)
@@ -720,14 +778,19 @@ async function runRender(cfg, level = 0) {
         }
         const fp = document.getElementById('exp-fragPrecision')
         if (fp) {
-          fp.value = 'mediump'
+          // FIX 360p jelek: mediump degrades glow/blur/shadow, very visible
+          // at low res. highp keeps the preset look; cost is small vs render.
+          fp.value = 'highp'
           fp.dispatchEvent(new Event('change', { bubbles: true }))
         }
       } catch {}
     }, resolution)
 
     console.log(`[AM] Starting renderVideo at ${resolution}p ${fps} FPS...`)
-    const STALL_MS = 75000
+    // FIX 1080p stuck: 75s was too short on a CPU-only runner — a heavy
+    // frame can legitimately take >75s, triggering a false stall + full
+    // restart. 120s avoids most false stalls without hiding a real hang.
+    const STALL_MS = 120000
     let stalled = false
     let slow = false
     const renderT0 = Date.now()
@@ -872,6 +935,8 @@ async function runRender(cfg, level = 0) {
       bytes: finalStat.size,
       fps,
       resolution,
+      requestedResolution: reqRes || 0,
+      downgradedFrom: downgradedFrom || 0,
       title: info.title || cfg.preset || '',
       hasAudio: Boolean(probe?.hasAudio),
       audioFixApplied,
@@ -897,7 +962,7 @@ async function main() {
   if (action === 'inspect') {
     await runInspect(cfg)
   } else {
-    const MAX = 5
+    const MAX = MAX_RENDER_ATTEMPTS
     let level = 0
     for (let attempt = 1; attempt <= MAX; attempt++) {
       try {
