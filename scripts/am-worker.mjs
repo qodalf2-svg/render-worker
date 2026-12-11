@@ -954,13 +954,38 @@ async function runRender(cfg, level = 0) {
     // frame can legitimately take >75s, triggering a false stall + full
     // restart. 120s avoids most false stalls without hiding a real hang.
     const STALL_MS = 120000
+    // FIX 100% nyangkut: render yang sudah 359/359 (100%) tapi finalize
+    // (extract video dari renderer) tidak pernah balik akan diam di frame
+    // terakhir — stall watchdog lama membunuh browser, lalu main loop
+    // me-render ulang dari nol dan nyangkut lagi di 100%, membuang tiap
+    // attempt. Jadi di 100% jangan bunuh browser untuk stall; tunggu
+    // finalize dengan watchdog terpisah, dan kalau 180 detik tidak
+    // selesai, gagal dengan error khusus yang TIDAK di-retry.
+    const FINALIZE_MS = 180000
     let stalled = false
     let slow = false
+    let finalizeStuck = false
+    let finalizeSince = 0
+    let lastTotal = 0
     const renderT0 = Date.now()
     let lastFrame = -1
     let lastMoveAt = Date.now()
     const progressTimer = setInterval(async () => {
+      const atFull = lastTotal > 0 && lastFrame >= lastTotal
       if (Date.now() - lastMoveAt > STALL_MS) {
+        if (atFull) {
+          // Sudah 100%: bukan stall, tapi finalize yang tidak balik.
+          // Jangan bunuh browser untuk stall; beri waktu finalize, lalu
+          // batalkan tanpa retry kalau tetap tidak selesai.
+          if (!finalizeSince) finalizeSince = Date.now()
+          if (Date.now() - finalizeSince > FINALIZE_MS && !finalizeStuck) {
+            finalizeStuck = true
+            console.error(`[AM] Render 100% (frame ${lastFrame}/${lastTotal}) tapi finalize tidak selesai > ${FINALIZE_MS / 1000}s, batalkan (tidak di-retry).`)
+            browser.close().catch(() => {})
+            try { process.kill(browser.process?.()?.pid, 'SIGKILL') } catch {}
+          }
+          return
+        }
         if (!stalled) {
           stalled = true
           console.error(`[AM] Render macet di frame ${lastFrame} > ${STALL_MS / 1000}s, restart browser.`)
@@ -976,10 +1001,18 @@ async function runRender(cfg, level = 0) {
         ])
         if (prog) {
           const cur = prog.currentFrame || 0
-          if (cur !== lastFrame) { lastFrame = cur; lastMoveAt = Date.now() }
+          if (cur !== lastFrame) { lastFrame = cur; lastMoveAt = Date.now(); finalizeSince = 0 }
           const el = (Date.now() - renderT0) / 1000
           const total = prog.totalFrames || 0
-          if (!slow && level < LADDER.length - 1 && el > 100 && cur > 0 && total > 0 && (el / cur) * total > SLOW_BUDGET_S) {
+          if (total > 0) lastTotal = total
+          // 100% tercapai: mulai hitung waktu finalize, jangan anggap stall.
+          if (total > 0 && cur >= total && !finalizeSince) {
+            finalizeSince = Date.now()
+            console.error(`[AM] Render sudah 100% (frame ${cur}/${total}), menunggu finalize...`)
+          }
+          // Jangan turun level (bunuh browser + retry) saat sudah 100%:
+          // itu juga akan me-render ulang dari nol dan nyangkut lagi.
+          if (!slow && cur < total && level < LADDER.length - 1 && el > 100 && cur > 0 && total > 0 && (el / cur) * total > SLOW_BUDGET_S) {
             slow = true
             console.error(`[AM] Render terlalu lambat (${cur}/${total} dalam ${Math.round(el)}s, proyeksi ${Math.round((el / cur) * total)}s), turun ke mode hemat.`)
             browser.close().catch(() => {})
@@ -1082,6 +1115,7 @@ async function runRender(cfg, level = 0) {
         }
       }, { targetFps: fps, targetRes: resolution })
     } catch (e) {
+      if (finalizeStuck) throw new Error(`RENDER_FINALIZE_TIMEOUT: Render sudah 100% (frame ${lastFrame}/${lastTotal}) tapi finalize tidak selesai dalam ${FINALIZE_MS / 1000} detik — video tidak kembali dari renderer.`)
       if (slow) throw new Error('RENDER_SLOW')
       if (stalled) throw new Error('RENDER_STALLED')
       throw e
@@ -1145,6 +1179,9 @@ async function main() {
         await runRender(cfg, level)
         return
       } catch (e) {
+        // RENDER_FINALIZE_TIMEOUT tidak di-retry: render sudah 100%,
+        // mengulang dari nol hanya akan nyangkut lagi di 100%.
+        if (typeof e?.message === 'string' && e.message.startsWith('RENDER_FINALIZE_TIMEOUT')) throw e
         if (e?.message === 'RENDER_SLOW') level++
         else if (e?.message !== 'RENDER_STALLED' || attempt === MAX) throw e
         console.error('[AM] Stall, mengulang render dari awal...')
