@@ -17,6 +17,43 @@ const AM_PRESET_URL = 'https://am.zervida.my.id/runtime/preset.html?mode=simple'
 const AM_PRESETS_API = 'https://am.zervida.my.id/api/presets'
 const BROWSER_TIMEOUT = 25 * 60 * 1000
 
+function resolveTimeoutPolicy(cfg = {}) {
+  const rawTimeout = cfg?.timeoutMs
+  const parsedTimeout = rawTimeout === null || rawTimeout === undefined || rawTimeout === ''
+    ? 0
+    : Number(rawTimeout)
+  const hasPositiveTimeout = Number.isFinite(parsedTimeout) && parsedTimeout > 0
+  const noTimeout = cfg?.noTimeout === true || parsedTimeout === 0 || !hasPositiveTimeout
+  return {
+    noTimeout,
+    timeoutMs: noTimeout ? 0 : Math.floor(parsedTimeout)
+  }
+}
+
+function parseDefinitionToRes(definition) {
+  const raw = String(definition || '').trim().toLowerCase()
+  if (!raw) return 0
+  if (raw === '4k' || raw === 'uhd') return 2160
+  if (raw === '2k' || raw === 'qhd') return 1440
+  if (raw === 'fhd' || raw === 'fullhd') return 1080
+  if (raw === 'hd') return 720
+  const m = raw.match(/(\d{3,4})p?\b/)
+  return m ? Number(m[1]) || 0 : 0
+}
+
+function resolveRequestedQuality(cfg = {}) {
+  const rawRes = Number(cfg?.resolution || 0)
+  const defRes = parseDefinitionToRes(cfg?.definition)
+  const requestedResolution = (Number.isFinite(rawRes) && rawRes > 0)
+    ? Math.round(rawRes)
+    : (defRes > 0 ? defRes : 720)
+  const requestedDefinition = String(cfg?.definition || '').trim() || `${requestedResolution}p`
+  return {
+    requestedResolution,
+    requestedDefinition
+  }
+}
+
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
 }
@@ -264,13 +301,14 @@ const FAKE_AAC_INIT = `(() => {
   if (Native) window.AudioEncoder = Wrap
 })()`
 
-async function launchBrowser() {
+async function launchBrowser(timeoutPolicy = { noTimeout: true, timeoutMs: 0 }) {
   const { chromium } = loadPlaywright()
   const executablePath = findChromeExecutable()
   console.log(`[AM] Launching Chromium (${executablePath || 'playwright-bundled'})`)
+  const launchTimeout = timeoutPolicy.noTimeout ? 0 : (timeoutPolicy.timeoutMs || BROWSER_TIMEOUT)
   const launchOpts = {
     headless: true,
-    timeout: BROWSER_TIMEOUT,
+    timeout: launchTimeout,
     ignoreDefaultArgs: ['--mute-audio'],
     args: [
       '--no-sandbox',
@@ -289,11 +327,13 @@ async function launchBrowser() {
   return chromium.launch(launchOpts)
 }
 
-async function openAMPage(browser, { captureAudioPath = null, inspectOnly = false, targetPreset = '' } = {}) {
+async function openAMPage(browser, { captureAudioPath = null, inspectOnly = false, targetPreset = '', timeoutPolicy = { noTimeout: true, timeoutMs: 0 } } = {}) {
   const page = await browser.newPage({
     viewport: inspectOnly ? { width: 640, height: 640 } : { width: 720, height: 1280 }
   })
-  page.setDefaultTimeout(BROWSER_TIMEOUT)
+  const pageTimeoutMs = timeoutPolicy.noTimeout ? 0 : (timeoutPolicy.timeoutMs || BROWSER_TIMEOUT)
+  page.setDefaultTimeout(pageTimeoutMs)
+  page.setDefaultNavigationTimeout(pageTimeoutMs)
   if (!inspectOnly) await page.addInitScript(FAKE_AAC_INIT)
 
   const capturedAudio = { path: null, url: null, contentType: null, armed: false }
@@ -331,11 +371,11 @@ async function openAMPage(browser, { captureAudioPath = null, inspectOnly = fals
 
   await page.goto(AM_PRESET_URL, {
     waitUntil: 'domcontentloaded',
-    timeout: BROWSER_TIMEOUT
+    timeout: pageTimeoutMs
   })
 
   await page.waitForFunction(() => typeof window.AM !== 'undefined', null, {
-    timeout: 60000
+    timeout: timeoutPolicy.noTimeout ? 0 : Math.min(60000, pageTimeoutMs)
   })
 
   await page.evaluate((isInspect) => {
@@ -629,10 +669,10 @@ async function resolvePresetXmlText(resolved) {
   if (input.startsWith('<?xml') || input.startsWith('<scene')) return input
   if (!/^https?:\/\//i.test(input) && !input.startsWith('/preset/')) return null
 
-  const fetchText = async (url, timeoutMs = 30000) => {
+  const fetchText = async (url, fetchTimeoutMs = 30000) => {
     const res = await fetch(url, {
       headers: { 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36' },
-      signal: AbortSignal.timeout(timeoutMs)
+      signal: AbortSignal.timeout(fetchTimeoutMs)
     })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const len = Number(res.headers.get('content-length') || 0)
@@ -679,6 +719,7 @@ async function resolvePresetXmlText(resolved) {
 }
 
 async function runInspect(cfg) {
+  const timeoutPolicy = resolveTimeoutPolicy(cfg)
   const { resolved, matchedName } = await resolvePresetInput(cfg.preset, cfg.presetFile)
   // FAST PATH: parse the preset XML directly in Node — no browser launch,
   // so heavy presets (60fps / hundreds of effects) inspect in seconds
@@ -694,6 +735,8 @@ async function runInspect(cfg) {
         preset: cfg.preset || matchedName || '',
         resolvedPreset: cfg.presetFile ? null : resolved,
         matchedName,
+        noTimeout: timeoutPolicy.noTimeout,
+        timeoutMs: timeoutPolicy.timeoutMs,
         ...info
       }
       await fsp.writeFile(path.join(WORKDIR, 'render_meta.json'), JSON.stringify(meta, null, 2))
@@ -705,10 +748,11 @@ async function runInspect(cfg) {
   }
   let browser = null
   try {
-    browser = await launchBrowser()
+    browser = await launchBrowser(timeoutPolicy)
     const { page, capturedAudio } = await openAMPage(browser, {
       inspectOnly: true,
-      targetPreset: matchedName || cfg.preset || ''
+      targetPreset: matchedName || cfg.preset || '',
+      timeoutPolicy
     })
     const info = await loadAndInspect(page, resolved, capturedAudio)
     const meta = {
@@ -717,6 +761,8 @@ async function runInspect(cfg) {
       preset: cfg.preset || matchedName || '',
       resolvedPreset: cfg.presetFile ? null : resolved,
       matchedName,
+      noTimeout: timeoutPolicy.noTimeout,
+      timeoutMs: timeoutPolicy.timeoutMs,
       ...info
     }
     await fsp.writeFile(path.join(WORKDIR, 'render_meta.json'), JSON.stringify(meta, null, 2))
@@ -739,6 +785,8 @@ const MAX_RENDER_ATTEMPTS = 3
 
 async function runRender(cfg, level = 0) {
   const startedAt = Date.now()
+  const timeoutPolicy = resolveTimeoutPolicy(cfg)
+  const { requestedResolution, requestedDefinition } = resolveRequestedQuality(cfg)
   const outName = process.env.OUTPUT_NAME || cfg.outputName || 'output.mp4'
   const outPath = path.join(WORKDIR, outName)
   const rawVideoPath = path.join(WORKDIR, 'raw_output.mp4')
@@ -746,20 +794,15 @@ async function runRender(cfg, level = 0) {
 
   const lad = LADDER[Math.min(level, LADDER.length - 1)]
   const fps = Math.max(15, Math.min(60, Number(cfg.fps || 30) || 30, level ? lad.fps : 60))
-  const allowedRes = [270, 360, 480, 720, 960, 1080]
-  const reqRes = Number(cfg.resolution || 0)
-  let resolution = Math.min(allowedRes.includes(reqRes) ? reqRes : 720, level ? lad.res : 1080)
-  // FIX 1080p stuck: cap heavy presets to 720p BEFORE starting, instead of
-  // burning a full 1080p attempt and then stalling. Heavy = long or many layers.
-  // The cap is reported in meta (downgradedFrom) so the plugin can tell the user.
+  // Honor requested resolution and definition as-is (including heavy 1080p).
+  // Do not pre-cap or post-inspect downgrade 1080p to 720p.
+  let resolution = level ? Math.min(requestedResolution, lad.res) : requestedResolution
   let downgradedFrom = 0
-  const heavyHint = (Number(cfg.durationMs || 0) >= 15000) || (Number(cfg.layerCount || 0) >= 30)
-  if (resolution === 1080 && heavyHint && level === 0) {
-    downgradedFrom = 1080
-    resolution = 720
-    console.log('[AM] 1080p terlalu berat untuk preset ini, turun ke 720p biar nggak stuck.')
+  let downgradeReason = null
+  if (level && resolution < requestedResolution) {
+    downgradedFrom = requestedResolution
+    downgradeReason = 'runner_slow_ladder'
   }
-  if (level && resolution !== reqRes && !downgradedFrom) downgradedFrom = reqRes
   if (level) console.log(`[AM] Mode hemat level ${level}: ${resolution}p @ ${fps}fps`)
 
   const { resolved: resolvedPreset, matchedName } = cfg.presetFile
@@ -770,24 +813,17 @@ async function runRender(cfg, level = 0) {
 
   let browser = null
   try {
-    browser = await launchBrowser()
+    browser = await launchBrowser(timeoutPolicy)
     const { page, capturedAudio } = await openAMPage(browser, {
       captureAudioPath: capturedAudioPath,
       inspectOnly: false,
-      targetPreset: matchedName || cfg.preset || resolvedPreset
+      targetPreset: matchedName || cfg.preset || resolvedPreset,
+      timeoutPolicy
     })
 
     console.log(`[AM] Loading preset (${cfg.presetFile ? `XML file: ${cfg.presetFile}` : resolvedPreset})`)
     const info = await loadAndInspect(page, resolvedPreset, capturedAudio)
     console.log(`[AM] Loaded: title="${info.title}" slots=${info.totalSlots} ${info.width}x${info.height} hasAudio=${info.hasAudio}`)
-    // FIX 1080p stuck (post-inspect cap): preset duration/layers are only
-    // known after load. A long/heavy preset at 1080p on a CPU-only runner
-    // stalls and burns the 60-min Actions timeout, so cap to 720p now.
-    if (resolution === 1080 && level === 0 && ((Number(info.durationMs || 0) >= 15000) || (Number(info.layerCount || 0) >= 30))) {
-      downgradedFrom = 1080
-      resolution = 720
-      console.log('[AM] 1080p terlalu berat untuk preset ini (durasi/layer banyak), turun ke 720p biar nggak stuck.')
-    }
 
     const inputPhotos = Array.isArray(cfg.photos) ? cfg.photos : []
     if (!inputPhotos.length && info.totalSlots > 0) {
@@ -935,7 +971,15 @@ async function runRender(cfg, level = 0) {
       try {
         const sel = document.getElementById('expRes')
         if (sel) {
-          sel.value = String(targetRes)
+          const targetStr = String(targetRes)
+          const hasOpt = Array.from(sel.options || []).some((o) => String(o.value) === targetStr)
+          if (!hasOpt) {
+            const opt = document.createElement('option')
+            opt.value = targetStr
+            opt.textContent = `${targetStr}p`
+            sel.appendChild(opt)
+          }
+          sel.value = targetStr
           sel.dispatchEvent(new Event('change', { bubbles: true }))
         }
         const en = document.getElementById('exp-enabled')
@@ -953,30 +997,31 @@ async function runRender(cfg, level = 0) {
       } catch {}
     }, resolution)
 
-    console.log(`[AM] Starting renderVideo at ${resolution}p ${fps} FPS...`)
-    // FIX 1080p stuck: 75s was too short on a CPU-only runner — a heavy
-    // frame can legitimately take >75s, triggering a false stall + full
-    // restart. 120s avoids most false stalls without hiding a real hang.
+    console.log(`[AM] Starting renderVideo at ${resolution}p (definition=${requestedDefinition}) ${fps} FPS... noTimeout=${timeoutPolicy.noTimeout} timeoutMs=${timeoutPolicy.timeoutMs}`)
+    // When noTimeout is active (noTimeout: true or timeoutMs: 0), do not arm
+    // any internal deadline, stall-kill, finalize-kill, or slow-downgrade timer.
     const STALL_MS = 120000
-    // FIX 100% nyangkut: render yang sudah 359/359 (100%) tapi finalize
-    // (extract video dari renderer) tidak pernah balik akan diam di frame
-    // terakhir — stall watchdog lama membunuh browser, lalu main loop
-    // me-render ulang dari nol dan nyangkut lagi di 100%, membuang tiap
-    // attempt. Jadi di 100% jangan bunuh browser untuk stall; tunggu
-    // finalize dengan watchdog terpisah, dan kalau 180 detik tidak
-    // selesai, gagal dengan error khusus yang TIDAK di-retry.
     const FINALIZE_MS = 180000
     let stalled = false
     let slow = false
     let finalizeStuck = false
+    let timedOut = false
     let finalizeSince = 0
     let lastTotal = 0
     const renderT0 = Date.now()
     let lastFrame = -1
     let lastMoveAt = Date.now()
+    const deadlineTimer = (!timeoutPolicy.noTimeout && timeoutPolicy.timeoutMs > 0)
+      ? setTimeout(() => {
+        timedOut = true
+        console.error(`[AM] Render melewati batas waktu internal ${timeoutPolicy.timeoutMs}ms, menghentikan browser.`)
+        browser.close().catch(() => {})
+        try { process.kill(browser.process?.()?.pid, 'SIGKILL') } catch {}
+      }, timeoutPolicy.timeoutMs)
+      : null
     const progressTimer = setInterval(async () => {
       const atFull = lastTotal > 0 && lastFrame >= lastTotal
-      if (Date.now() - lastMoveAt > STALL_MS) {
+      if (!timeoutPolicy.noTimeout && Date.now() - lastMoveAt > STALL_MS) {
         if (atFull) {
           // Sudah 100%: bukan stall, tapi finalize yang tidak balik.
           // Jangan bunuh browser untuk stall; beri waktu finalize, lalu
@@ -1014,9 +1059,8 @@ async function runRender(cfg, level = 0) {
             finalizeSince = Date.now()
             console.error(`[AM] Render sudah 100% (frame ${cur}/${total}), menunggu finalize...`)
           }
-          // Jangan turun level (bunuh browser + retry) saat sudah 100%:
-          // itu juga akan me-render ulang dari nol dan nyangkut lagi.
-          if (!slow && cur < total && level < LADDER.length - 1 && el > 100 && cur > 0 && total > 0 && (el / cur) * total > SLOW_BUDGET_S) {
+          // Jangan turun level (bunuh browser + retry) saat noTimeout aktif atau sudah 100%.
+          if (!timeoutPolicy.noTimeout && !slow && cur < total && level < LADDER.length - 1 && el > 100 && cur > 0 && total > 0 && (el / cur) * total > SLOW_BUDGET_S) {
             slow = true
             console.error(`[AM] Render terlalu lambat (${cur}/${total} dalam ${Math.round(el)}s, proyeksi ${Math.round((el / cur) * total)}s), turun ke mode hemat.`)
             browser.close().catch(() => {})
@@ -1119,11 +1163,13 @@ async function runRender(cfg, level = 0) {
         }
       }, { targetFps: fps, targetRes: resolution })
     } catch (e) {
+      if (timedOut) throw new Error(`RENDER_TIMEOUT: Render melewati batas waktu internal ${timeoutPolicy.timeoutMs}ms.`)
       if (finalizeStuck) throw new Error(`RENDER_FINALIZE_TIMEOUT: Render sudah 100% (frame ${lastFrame}/${lastTotal}) tapi finalize tidak selesai dalam ${FINALIZE_MS / 1000} detik — video tidak kembali dari renderer.`)
       if (slow) throw new Error('RENDER_SLOW')
       if (stalled) throw new Error('RENDER_STALLED')
       throw e
     } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer)
       clearInterval(progressTimer)
     }
 
@@ -1142,20 +1188,34 @@ async function runRender(cfg, level = 0) {
     })
 
     const finalStat = await fsp.stat(outPath)
+    const probedW = Number(probe?.width || 0) || 0
+    const probedH = Number(probe?.height || 0) || 0
+    const probedShortEdge = (probedW > 0 && probedH > 0) ? Math.min(probedW, probedH) : 0
+    let actualResolution = resolution
+    if (!downgradedFrom && probedShortEdge > 0 && requestedResolution > 0 && probedShortEdge < requestedResolution - 16) {
+      downgradedFrom = requestedResolution
+      actualResolution = probedShortEdge
+      downgradeReason = 'renderer_output_lower_than_requested'
+    }
     const meta = {
       ok: true,
       action: 'render',
       bytes: finalStat.size,
       fps,
-      resolution,
-      requestedResolution: reqRes || 0,
+      resolution: actualResolution,
+      definition: `${actualResolution}p`,
+      requestedResolution,
+      requestedDefinition,
       downgradedFrom: downgradedFrom || 0,
+      downgradeReason,
+      noTimeout: timeoutPolicy.noTimeout,
+      timeoutMs: timeoutPolicy.timeoutMs,
       title: info.title || cfg.preset || '',
       hasAudio: Boolean(probe?.hasAudio),
       audioFixApplied,
       durationSec: probe?.durationSec || 0,
-      width: probe?.width || info.width || 0,
-      height: probe?.height || info.height || 0,
+      width: probedW || info.width || 0,
+      height: probedH || info.height || 0,
       totalSlots: slotCount,
       elapsedMs: Date.now() - startedAt
     }
@@ -1183,9 +1243,8 @@ async function main() {
         await runRender(cfg, level)
         return
       } catch (e) {
-        // RENDER_FINALIZE_TIMEOUT tidak di-retry: render sudah 100%,
-        // mengulang dari nol hanya akan nyangkut lagi di 100%.
-        if (typeof e?.message === 'string' && e.message.startsWith('RENDER_FINALIZE_TIMEOUT')) throw e
+        // RENDER_TIMEOUT / RENDER_FINALIZE_TIMEOUT tidak di-retry.
+        if (typeof e?.message === 'string' && (e.message.startsWith('RENDER_FINALIZE_TIMEOUT') || e.message.startsWith('RENDER_TIMEOUT'))) throw e
         if (e?.message === 'RENDER_SLOW') level++
         else if (e?.message !== 'RENDER_STALLED' || attempt === MAX) throw e
         console.error('[AM] Stall, mengulang render dari awal...')
