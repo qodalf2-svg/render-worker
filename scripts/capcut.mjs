@@ -7,13 +7,36 @@ import path from 'node:path';
 
 const CAPCUT_WEB = 'https://www.capcut.com';
 const FEED_API = 'https://feed-api.capcutapi.com';
-const EDIT_API = 'https://edit-api-sg.capcut.com';
 const MAILTM = 'https://api.mail.tm';
-const AID = '348188';
-const APPVR = '20.7.0';
-const SDK_VERSION_WEB = '180.0.0';
 const SDK_VERSION_RENDER = '21.8.0';
 const SDK_VERSION_APP = '197.0.0';
+
+// Fallback config (panel lama). Discovery live dari editor CapCut resmi
+// menimpa nilai ini; kalau discovery gagal, fallback ini tetap dipakai.
+const FALLBACK_CONFIG = {
+  origin: CAPCUT_WEB,
+  editorUrl: `${CAPCUT_WEB}/editor`,
+  editApi: 'https://edit-api-sg.capcut.com',
+  aid: '348188',
+  appVersion: '20.7.0',
+  sdkVersion: '180.0.0',
+  channel: 'sg',
+  region: '',
+  sign: { prefix: '9e2c', suffix: '11ac', slice: 7, pf: '7', tdid: 'web' },
+  definitions: { 720: '720p', 1080: '1080p', 1440: '2k', 2160: '4k' },
+  endpoints: {},
+  source: 'fallback',
+};
+let CONFIG = structuredClone(FALLBACK_CONFIG);
+let liveConfigPromise = null;
+let liveConfigAt = 0;
+let liveConfigFailedAt = 0;
+const LIVE_CONFIG_TTL_MS = 10 * 60 * 1000;
+const LIVE_CONFIG_RETRY_MS = 2 * 60 * 1000;
+const EDIT_API = () => CONFIG.editApi;
+const AID = () => CONFIG.aid;
+const APPVR = () => CONFIG.appVersion;
+const SDK_VERSION_WEB = () => CONFIG.sdkVersion;
 const TIMEOUT_MS = 20000;
 const XOR_KEY = 0x05;
 const DEFAULT_REGION = 'ID';
@@ -40,41 +63,393 @@ export function xor5hex(input) {
   return Buffer.from([...Buffer.from(input, 'utf8')].map((b) => b ^ XOR_KEY)).toString('hex');
 }
 
-export function webSign(pathname, { ts = Math.floor(Date.now() / 1000), pf = '7', tdid = 'web' } = {}) {
+export function webSign(pathname, { ts = Math.floor(Date.now() / 1000), pf = CONFIG.sign.pf, tdid = CONFIG.sign.tdid } = {}) {
+  const signPf = String(pf) === '0' ? 0 : pf;
   return crypto
     .createHash('md5')
-    .update(`9e2c|${pathname.slice(-7)}|${pf === '7' ? 7 : 0}|${APPVR}|${ts}|${tdid}|11ac`)
+    .update(`${CONFIG.sign.prefix}|${pathname.slice(-CONFIG.sign.slice)}|${signPf}|${APPVR()}|${ts}|${tdid}|${CONFIG.sign.suffix}`)
     .digest('hex');
 }
 
-function apiHeaders(pathname, { pf = '7', session = null } = {}) {
+function apiHeaders(pathname, { pf = CONFIG.sign.pf, session = null } = {}) {
   const ts = Math.floor(Date.now() / 1000);
   const headers = {
     'content-type': 'application/json',
-    loc: 'sg',
-    'app-sdk-version': pf === '7' ? SDK_VERSION_WEB : SDK_VERSION_APP,
+    loc: CONFIG.channel || 'sg',
+    'app-sdk-version': String(pf) === '0' ? SDK_VERSION_APP : SDK_VERSION_WEB(),
     lan: 'en',
     pf,
-    appvr: APPVR,
-    tdid: 'web',
+    appvr: APPVR(),
+    tdid: CONFIG.sign.tdid,
     'sign-ver': '1',
     sign: webSign(pathname, { ts, pf }),
     'device-time': String(ts),
-    origin: CAPCUT_WEB,
-    referer: `${CAPCUT_WEB}/`,
+    origin: CONFIG.origin,
+    referer: CONFIG.editorUrl || `${CAPCUT_WEB}/`,
     'user-agent': UA,
   };
   if (session) headers.cookie = session.startsWith('sessionid=') ? session : `sessionid=${session}`;
   return headers;
 }
 
-async function request(url, { method = 'GET', headers = {}, body, retries = 2, json = true } = {}) {
+// ============================================================
+// LIVE CONFIG DISCOVERY (porting dari zapo-bot src/capcut.js)
+// Origin dikunci ke CapCut resmi, cookie session tidak pernah
+// dikirim saat discovery, halaman/script dibatasi jumlah+ukuran.
+// ============================================================
+const ENDPOINT_LEAFS = {
+  multiGetTemplates: 'multi_get_templates',
+  addUsage: 'add_usage_amount',
+  getTemplateDetail: 'get_template_detail',
+  uploadSign: 'upload_sign',
+  prepareUploadCloud: 'prepare_upload_cloud',
+  createCloudAsset: 'create_cloud_asset',
+  deleteAssets: 'asset/delete',
+  saveVideoDraft: 'video_draft/save',
+  getUserWorkspaces: 'get_user_workspaces',
+  getUserInfo: 'web/user_info',
+  createRenderTask: 'render_task/create',
+  getRenderTask: 'render_task/batch_get',
+};
+const KNOWN_PATH_LEAFS = [
+  ['multi_get_templates', 'multiGetTemplates'],
+  ['add_usage_amount', 'addUsage'],
+  ['prepare_upload_cloud', 'prepareUploadCloud'],
+  ['create_cloud_asset', 'createCloudAsset'],
+  ['asset/delete', 'deleteAssets'],
+  ['video_draft/save', 'saveVideoDraft'],
+  ['get_user_workspaces', 'getUserWorkspaces'],
+  ['render_task/create', 'createRenderTask'],
+  ['render_task/batch_get', 'getRenderTask'],
+];
+
+function isAllowedCapcutHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return h === 'capcut.com' || h.endsWith('.capcut.com') || h.endsWith('.capcutapi.com');
+}
+
+export function parseConfigHtml(html) {
+  const found = {};
+  const wanted = { apihost: 'apiHost', appversion: 'appVersion', sdkversion: 'sdkVersion', appid: 'appId', aid: 'appId', channel: 'channel', region: 'region' };
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return;
+    for (const [key, value] of Object.entries(node)) {
+      const name = wanted[key.toLowerCase().replace(/[^a-z]/g, '')];
+      if (name && (typeof value === 'string' || typeof value === 'number')) {
+        if (name === 'apiHost') {
+          if (String(value).includes('edit')) found[name] = value;
+          else found[name] ??= value;
+        } else if (found[name] === undefined) found[name] = value;
+      }
+      visit(value);
+    }
+  };
+  for (const match of String(html).matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)) {
+    try { visit(JSON.parse(match[1].trim())); } catch {}
+  }
+  for (const match of String(html).matchAll(/([A-Z][A-Z0-9_]*):([^;<]+);/g)) {
+    const name = wanted[match[1].toLowerCase().replace(/[^a-z]/g, '').replace(/^gtw/, '')];
+    if (name && found[name] === undefined) found[name] = match[2].trim();
+  }
+  return found;
+}
+
+function pageLinks(html, base) {
+  const links = [];
+  for (const match of String(html).matchAll(/href="([^"]+)"/gi)) {
+    try {
+      const url = new URL(match[1].replace(/&amp;/g, '&'), base);
+      if (url.origin === new URL(base).origin) links.push(url);
+    } catch {}
+  }
+  return links;
+}
+
+function scriptUrls(html, base) {
+  const urls = [];
+  for (const match of String(html).matchAll(/<script[^>]+src="([^"]+)"/gi)) {
+    try {
+      const url = new URL(match[1], base);
+      if (url.protocol === 'https:' && isAllowedCapcutHost(url.hostname)) urls.push(url.href);
+    } catch {}
+  }
+  return [...new Set(urls)].slice(0, 24);
+}
+
+export function scanBundle(text, config) {
+  for (const match of String(text).matchAll(/["'`](\/[a-z0-9_][a-z0-9_\/-]*)["'`]/gi)) {
+    const path = match[1];
+    for (const [name, leaf] of Object.entries(ENDPOINT_LEAFS)) {
+      if (!config.endpoints[name] && (path === `/${leaf}` || path.endsWith(`/${leaf}`))) config.endpoints[name] = path;
+    }
+  }
+  const sign = String(text).match(/([0-9a-f]{4})\|[^`]*?slice\(-(\d+)\)[^`]*?\|([0-9a-f]{4})`/);
+  if (sign && !config.sign) config.sign = { prefix: sign[1], suffix: sign[3], slice: Number(sign[2]) };
+  if (config.sign) {
+    config.sign.pf ??= String(text).match(/pf:"([^"]+)"/)?.[1];
+    config.sign.tdid ??= String(text).match(/tdid:"([^"]+)"/)?.[1];
+  }
+  for (const match of String(text).matchAll(/\{(\d{3,4}:"(?:[0-9]+p|2k|4k)"(?:,\d{3,4}:"(?:[0-9]+p|2k|4k)")+)\}/g)) {
+    const entries = [...match[1].matchAll(/(\d{3,4}):"([0-9]+p|2k|4k)"/g)];
+    if (entries.length > Object.keys(config.definitions).length) {
+      config.definitions = Object.fromEntries(entries.map((entry) => [entry[1], entry[2]]));
+    }
+  }
+  if (!Object.keys(config.definitions).length) {
+    for (const match of String(text).matchAll(/(\d{3,4})\s*:\s*"([0-9]+p|2k|4k)"/g)) {
+      config.definitions[match[1]] = match[2];
+    }
+  }
+  config.apiHosts ??= [];
+  for (const match of String(text).matchAll(/https:\/\/[a-z0-9.-]*edit[a-z0-9.-]*\.[a-z]+/gi)) {
+    try {
+      const url = new URL(match[0]);
+      if (isAllowedCapcutHost(url.hostname) && !config.apiHosts.includes(match[0])) config.apiHosts.push(match[0]);
+    } catch {}
+  }
+  if (!config.apiHost) config.apiHost = config.apiHosts[0];
+  return config;
+}
+
+async function fetchTextCapped(url, fetchImpl, maxBytes) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetchImpl(url, {
+      headers: { accept: 'text/html,application/javascript,*/*;q=0.8', 'user-agent': UA },
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`CapCut page ${url} failed with status ${response.status}`);
+    const finalUrl = response.url || url;
+    if (!isAllowedCapcutHost(new URL(finalUrl).hostname)) throw new Error('CapCut discovery redirect keluar domain resmi');
+    const buf = Buffer.from(await response.arrayBuffer());
+    return { text: buf.subarray(0, maxBytes).toString('utf8'), url: finalUrl };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function findEditorPage(origin, fetchImpl) {
+  const queue = [origin, `${origin}/editor`];
+  const visited = new Set();
+  while (queue.length && visited.size < 8) {
+    const url = queue.shift();
+    if (visited.has(url)) continue;
+    visited.add(url);
+    const page = await fetchTextCapped(url, fetchImpl, 2 * 1024 * 1024);
+    const segments = new URL(page.url).pathname.split('/').filter(Boolean);
+    if (segments.includes('editor') && parseConfigHtml(page.text).appVersion) return page;
+    for (const link of pageLinks(page.text, page.url)) {
+      const parts = link.pathname.split('/').filter(Boolean);
+      if (parts.includes('editor')) queue.unshift(link.href);
+      else if (parts.some((part) => part.includes('editor'))) queue.push(link.href);
+    }
+  }
+  throw new Error('CapCut editor page not found from site links');
+}
+
+export async function discoverCapcutConfig({ origin = CAPCUT_WEB, fetchImpl = fetch } = {}) {
+  const base = new URL(origin).origin;
+  if (base !== CAPCUT_WEB) throw new Error('Discovery hanya dari origin CapCut resmi');
+  const page = await findEditorPage(base, fetchImpl);
+  const raw = { origin: base, editorUrl: page.url, endpoints: {}, definitions: {}, apiHosts: [], ...parseConfigHtml(page.text) };
+  const urls = scriptUrls(page.text, page.url);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(6, urls.length) }, async () => {
+    while (cursor < urls.length) {
+      const url = urls[cursor++];
+      try { scanBundle((await fetchTextCapped(url, fetchImpl, 3 * 1024 * 1024)).text, raw); } catch {}
+    }
+  });
+  await Promise.all(workers);
+  const prefixes = Object.values(raw.endpoints)
+    .map((path) => path.match(/^\/[a-z]+\/v\d+/)?.[0]).filter(Boolean);
+  const modal = prefixes.sort((a, b) =>
+    prefixes.filter((item) => item === b).length - prefixes.filter((item) => item === a).length)[0];
+  if (modal) {
+    for (const [name, path] of Object.entries(raw.endpoints)) {
+      if (!/^\/[a-z]+\/v\d+\//.test(path)) raw.endpoints[name] = modal + path;
+    }
+  }
+  let editApi = null;
+  try {
+    const candidate = new URL(String(raw.apiHost || '').startsWith('http') ? raw.apiHost : `https://${raw.apiHost}`);
+    if (candidate.protocol === 'https:' && isAllowedCapcutHost(candidate.hostname)) editApi = candidate.origin;
+  } catch {}
+  const definitions = {};
+  for (const [value, label] of Object.entries(raw.definitions || {})) {
+    const n = Number(value);
+    if (n >= 360 && n <= 2160 && /^(?:[0-9]+p|2k|4k)$/.test(String(label))) definitions[n] = String(label);
+  }
+  const config = {
+    origin: base,
+    editorUrl: page.url,
+    editApi,
+    aid: /^\d+$/.test(String(raw.appId || '')) ? String(raw.appId) : null,
+    appVersion: raw.appVersion ? String(raw.appVersion) : null,
+    sdkVersion: raw.sdkVersion ? String(raw.sdkVersion) : null,
+    channel: /^[a-z]{2}$/i.test(String(raw.channel || '')) ? String(raw.channel).toLowerCase() : null,
+    region: raw.region ? String(raw.region) : '',
+    sign: raw.sign?.prefix && raw.sign?.suffix && raw.sign?.pf && raw.sign?.tdid
+      ? { prefix: raw.sign.prefix, suffix: raw.sign.suffix, slice: Math.min(32, Math.max(1, Number(raw.sign.slice) || 7)), pf: String(raw.sign.pf), tdid: String(raw.sign.tdid) }
+      : null,
+    definitions,
+    endpoints: raw.endpoints,
+    source: 'live',
+  };
+  if (!config.editApi || !config.appVersion || !config.sdkVersion || !config.sign || Object.keys(config.definitions).length < 2) {
+    throw new Error(`CapCut live config incomplete: editApi=${Boolean(config.editApi)} appVersion=${Boolean(config.appVersion)} sdkVersion=${Boolean(config.sdkVersion)} sign=${Boolean(config.sign)} definitions=${Object.keys(config.definitions).length}`);
+  }
+  return config;
+}
+
+export async function ensureLiveConfig({ fetchImpl = fetch, force = false } = {}) {
+  const now = Date.now();
+  if (!force && CONFIG.source === 'live' && now - liveConfigAt < LIVE_CONFIG_TTL_MS) return CONFIG;
+  if (!force && liveConfigFailedAt && now - liveConfigFailedAt < LIVE_CONFIG_RETRY_MS) return CONFIG;
+  if (liveConfigPromise) return liveConfigPromise;
+  liveConfigPromise = (async () => {
+    try {
+      const discovered = await discoverCapcutConfig({ fetchImpl });
+      CONFIG = {
+        ...structuredClone(FALLBACK_CONFIG),
+        ...discovered,
+        aid: discovered.aid || FALLBACK_CONFIG.aid,
+        channel: discovered.channel || FALLBACK_CONFIG.channel,
+      };
+      liveConfigAt = Date.now();
+      liveConfigFailedAt = 0;
+    } catch {
+      liveConfigFailedAt = Date.now();
+      // CONFIG tetap fallback / live terakhir yang bagus.
+    } finally {
+      liveConfigPromise = null;
+    }
+    return CONFIG;
+  })();
+  return liveConfigPromise;
+}
+
+export function getCurrentConfig() {
+  return structuredClone(CONFIG);
+}
+
+function endpointFor(pathname) {
+  for (const [leaf, name] of KNOWN_PATH_LEAFS) {
+    if (pathname === `/${leaf}` || pathname.endsWith(`/${leaf}`)) {
+      return CONFIG.endpoints?.[name] || pathname;
+    }
+  }
+  return pathname;
+}
+
+export function normalizeDefinitions(definitions = CONFIG.definitions) {
+  return Object.entries(definitions || {})
+    .map(([value, label]) => ({ value: Number(value), label: String(label) }))
+    .filter((item) => item.value >= 360 && item.value <= 2160 && /^(?:[0-9]+p|2k|4k)$/.test(item.label))
+    .sort((a, b) => a.value - b.value);
+}
+
+export function definitionFor(width, height, definitions = CONFIG.definitions) {
+  const list = normalizeDefinitions(definitions);
+  if (!list.length) return '720p';
+  const shorter = Math.min(Number(width) || 0, Number(height) || 0) || list[0].value;
+  const picked = list.filter((item) => item.value <= shorter).pop() ?? list[0];
+  return picked.label;
+}
+
+export function exportSettings(width, height, definitions = CONFIG.definitions) {
+  const w = Number(width) || 0;
+  const h = Number(height) || 0;
+  const list = normalizeDefinitions(definitions);
+  if (!w || !h || !list.length) return list.map((item) => ({ id: item.label, label: item.label, definition: item.label, value: item.value }));
+  const shorter = Math.min(w, h);
+  const even = (value) => Math.max(2, Math.round(value / 2) * 2);
+  return list
+    .map((item) => {
+      const scaledWidth = even(w * item.value / shorter);
+      const scaledHeight = even(h * item.value / shorter);
+      return {
+        id: item.label,
+        label: `${item.label} (${scaledWidth}x${scaledHeight})`,
+        definition: item.label,
+        value: item.value,
+        width: scaledWidth,
+        height: scaledHeight,
+      };
+    })
+    .filter((item) => item.width * item.height <= 2160 * 3840);
+}
+
+export function resolveDefinition(input, width, height, definitions = CONFIG.definitions) {
+  const settings = exportSettings(width, height, definitions);
+  if (!input) {
+    const label = definitionFor(width, height, definitions);
+    return settings.find((item) => item.definition === label) || settings[0] || null;
+  }
+  const wanted = String(input).toLowerCase();
+  return settings.find((item) => item.definition === wanted) || null;
+}
+
+export async function getExportSettings(width, height, options = {}) {
+  await ensureLiveConfig(options);
+  return { settings: exportSettings(width, height), definitions: structuredClone(CONFIG.definitions), source: CONFIG.source };
+}
+
+export function parseCapcutSessionCookie(text) {
+  const raw = String(text || '').trim();
+  if (!raw || raw.length > 1024 * 1024) throw new CapcutError('File session kosong / terlalu besar', { code: 'INVALID_INPUT' });
+  const pairs = new Map();
+  const addPair = (name, value, domain = '') => {
+    const n = String(name || '').trim();
+    const v = String(value || '').trim();
+    if (!n || !v) return;
+    if (domain && !isAllowedCapcutHost(String(domain).replace(/^\./, ''))) return;
+    if (/^[A-Za-z0-9_-]+$/.test(n)) pairs.set(n, v);
+  };
+  if (raw.startsWith('{') || raw.startsWith('[')) {
+    const data = JSON.parse(raw);
+    const walk = (node) => {
+      if (!node || typeof node !== 'object') return;
+      if (node.name && node.value) addPair(node.name, node.value, node.domain || '');
+      if (node.cookie && typeof node.cookie === 'string') {
+        for (const part of node.cookie.split(';')) {
+          const idx = part.indexOf('=');
+          if (idx > 0) addPair(part.slice(0, idx), part.slice(idx + 1));
+        }
+      }
+      if (node.cookies && typeof node.cookies === 'object' && !Array.isArray(node.cookies)) {
+        for (const [name, value] of Object.entries(node.cookies)) addPair(name, value);
+      }
+      for (const child of Object.values(node)) walk(child);
+    };
+    walk(data);
+  } else {
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const cols = trimmed.split('\t');
+      if (cols.length >= 7) addPair(cols[5], cols[6], cols[0]);
+      else {
+        for (const part of trimmed.split(';')) {
+          const idx = part.indexOf('=');
+          if (idx > 0) addPair(part.slice(0, idx), part.slice(idx + 1));
+        }
+      }
+    }
+  }
+  if (!pairs.has('sessionid')) throw new CapcutError('Cookie sessionid CapCut tidak ditemukan di file itu', { code: 'INVALID_INPUT' });
+  return [...pairs.entries()].map(([name, value]) => `${name}=${value}`).join('; ');
+}
+
+async function request(url, { method = 'GET', headers = {}, body, retries = 2, json = true, fetchImpl = fetch } = {}) {
   let lastError;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
     try {
-      const response = await fetch(url, { method, headers, body, signal: controller.signal });
+      const response = await fetchImpl(url, { method, headers, body, signal: controller.signal });
       const text = await response.text();
       if (!json) return { payload: text, response, text };
       let payload;
@@ -125,7 +500,7 @@ function sessionFrom(cookies) {
 
 function passportQuery({ language = 'en', checkRegion = 1 } = {}) {
   return new URLSearchParams({
-    aid: AID,
+    aid: AID(),
     account_sdk_source: 'web',
     language,
     check_region: String(checkRegion),
@@ -189,6 +564,7 @@ export function normalizeTemplate(raw) {
 }
 
 export async function sendCode(email, { password = DEFAULT_PASSWORD, language = 'en' } = {}) {
+  await ensureLiveConfig();
   if (!email || typeof email !== 'string') {
     throw new CapcutError('Email wajib diisi', { code: 'INVALID_INPUT' });
   }
@@ -205,7 +581,7 @@ export async function sendCode(email, { password = DEFAULT_PASSWORD, language = 
     method: 'POST',
     headers: {
       'content-type': 'application/x-www-form-urlencoded',
-      appid: AID,
+      appid: AID(),
       origin: CAPCUT_WEB,
       referer: `${CAPCUT_WEB}/`,
       'user-agent': UA,
@@ -221,6 +597,7 @@ export async function sendCode(email, { password = DEFAULT_PASSWORD, language = 
 }
 
 export async function register(email, code, options = {}) {
+  await ensureLiveConfig();
   const password = options.password ?? DEFAULT_PASSWORD;
   const region = options.region ?? DEFAULT_REGION;
   const language = options.language ?? 'en';
@@ -246,7 +623,7 @@ export async function register(email, code, options = {}) {
     method: 'POST',
     headers: {
       'content-type': 'application/x-www-form-urlencoded',
-      appid: AID,
+      appid: AID(),
       origin: CAPCUT_WEB,
       referer: `${CAPCUT_WEB}/`,
       'user-agent': UA,
@@ -264,6 +641,7 @@ export async function register(email, code, options = {}) {
 }
 
 export async function login(email, password, { language = 'en' } = {}) {
+  await ensureLiveConfig();
   if (!email || !password) {
     throw new CapcutError('Email dan password wajib diisi', { code: 'INVALID_INPUT' });
   }
@@ -280,7 +658,7 @@ export async function login(email, password, { language = 'en' } = {}) {
     method: 'POST',
     headers: {
       'content-type': 'application/x-www-form-urlencoded',
-      appid: AID,
+      appid: AID(),
       origin: CAPCUT_WEB,
       referer: `${CAPCUT_WEB}/`,
       'user-agent': UA,
@@ -298,6 +676,7 @@ export async function login(email, password, { language = 'en' } = {}) {
 }
 
 export async function accountInfo(session, { language = 'en' } = {}) {
+  await ensureLiveConfig();
   if (!session || typeof session !== 'string') {
     throw new CapcutError('Sesi wajib diisi', { code: 'INVALID_INPUT' });
   }
@@ -305,7 +684,7 @@ export async function accountInfo(session, { language = 'en' } = {}) {
   const { payload } = await request(url, {
     headers: {
       'content-type': 'application/x-www-form-urlencoded',
-      appid: AID,
+      appid: AID(),
       origin: CAPCUT_WEB,
       referer: `${CAPCUT_WEB}/`,
       'user-agent': UA,
@@ -391,6 +770,7 @@ export async function registerWithTempMail(options = {}) {
 }
 
 export async function searchTemplates(keyword, { count = 20, cursor = 0, session = null } = {}) {
+  await ensureLiveConfig();
   if (!keyword || typeof keyword !== 'string') {
     throw new CapcutError('Keyword wajib diisi', { code: 'INVALID_INPUT' });
   }
@@ -412,23 +792,24 @@ export async function searchTemplates(keyword, { count = 20, cursor = 0, session
 }
 
 export async function getTemplate(templateId, { session = null } = {}) {
+  await ensureLiveConfig();
   const id = String(templateId ?? '').trim();
   if (!id) throw new CapcutError('templateId wajib diisi', { code: 'INVALID_INPUT' });
   const path = '/lv/v1/cc_web/replicate/multi_get_templates';
-  const { payload } = await request(`${EDIT_API}${path}`, {
+  const { payload } = await request(`${EDIT_API()}${path}`, {
     method: 'POST',
-    headers: apiHeaders(path, { pf: '7', session }),
+    headers: apiHeaders(path, { session }),
     body: JSON.stringify({
       biz_id: null,
       id: [id],
       enter_from: 'template_editor',
-      sdk_version: SDK_VERSION_WEB,
+      sdk_version: SDK_VERSION_WEB(),
       cc_web_version: 0,
     }),
   });
-  assertSuccess(payload, `${EDIT_API}${path}`);
+  assertSuccess(payload, `${EDIT_API()}${path}`);
   const raw = payload.data?.templates?.[0] ?? null;
-  if (!raw) throw new CapcutError('Template tidak ditemukan', { code: 'NOT_FOUND', url: `${EDIT_API}${path}` });
+  if (!raw) throw new CapcutError('Template tidak ditemukan', { code: 'NOT_FOUND', url: `${EDIT_API()}${path}` });
   return { template: normalizeTemplate(raw), raw };
 }
 
@@ -546,15 +927,15 @@ export async function useTemplate(templateId, { session = null, reportUsage = tr
   if (reportUsage) {
     try {
       const path = '/lv/v1/cc_web/replicate/add_usage_amount';
-      const { payload } = await request(`${EDIT_API}${path}`, {
+      const { payload } = await request(`${EDIT_API()}${path}`, {
         method: 'POST',
-        headers: apiHeaders(path, { pf: '7', session }),
+        headers: apiHeaders(path, { session }),
         body: JSON.stringify({
           biz_id: null,
           id,
           usage_amount: 1,
           enter_from: 'template_editor',
-          sdk_version: SDK_VERSION_WEB,
+          sdk_version: SDK_VERSION_WEB(),
         }),
       });
       usageReported = payload?.ret === 0 || payload?.ret === '0';
@@ -985,17 +1366,27 @@ function signVod(sts, host, params, body, method = 'GET') {
   return { headers, url: `https://${host}/?${query}`, bodyStr };
 }
 
-async function editApi(pathname, body, session) {
-  const { payload } = await request(`${EDIT_API}${pathname}`, {
+async function editApi(pathname, body, session, { fetchImpl = fetch } = {}) {
+  const resolvedPath = endpointFor(pathname);
+  const { payload } = await request(`${EDIT_API()}${resolvedPath}`, {
     method: 'POST',
-    headers: apiHeaders(pathname, { pf: '7', session }),
+    headers: apiHeaders(resolvedPath, { session }),
     body: JSON.stringify(body),
+    fetchImpl,
   });
-  assertSuccess(payload, `${EDIT_API}${pathname}`);
+  assertSuccess(payload, `${EDIT_API()}${resolvedPath}`);
   return payload;
 }
 
+export async function deleteWorkspaceAssets(session, workspaceId, assetIds, options = {}) {
+  const ids = [...new Set((assetIds || []).filter(Boolean).map(String))];
+  if (!session || !workspaceId || !ids.length) return null;
+  await ensureLiveConfig(options);
+  return editApi('/lv/v1/asset/delete', { workspace_id: String(workspaceId), asset_ids: ids }, session, options);
+}
+
 export async function getWorkspace(session) {
+  await ensureLiveConfig();
   const load = async () => {
     const payload = await editApi('/cc/v1/workspace/get_user_workspaces', { count: 20, cursor: '' }, session);
     return payload.data?.workspace_infos?.[0] ?? null;
@@ -1201,7 +1592,7 @@ function buildTemplateMeta(draft, owner) {
       updateTime: now,
       size: JSON.stringify(draft).length,
       segmentCount: main?.segments?.length ?? 0,
-      version: SDK_VERSION_WEB,
+      version: SDK_VERSION_WEB(),
       platformSupport: 'browser',
       isMainTrackEmpty: false,
       isScriptTemplate: false,
@@ -1216,8 +1607,8 @@ function buildTemplateMeta(draft, owner) {
       cover: 'cover.jpg',
       graphicInfo: { isUseInCn: false, isBatch: false },
     },
-    uploadSource: { owner, platform: 'browser', systemVersion: 'node', appVersion: APPVR, createTime: now },
-    createSource: { owner, platform: 'browser', systemVersion: 'node', appVersion: APPVR, createTime: now },
+    uploadSource: { owner, platform: 'browser', systemVersion: 'node', appVersion: APPVR(), createTime: now },
+    createSource: { owner, platform: 'browser', systemVersion: 'node', appVersion: APPVR(), createTime: now },
   };
 }
 
@@ -1609,6 +2000,37 @@ export function planMediaSlots(draft, entries, mediaFiles) {
 }
 
 export async function renderCloudTemplate(templateId, mediaFiles, options = {}) {
+  await ensureLiveConfig(options);
+  const cleanupIds = [];
+  let cleanupWorkspaceId = null;
+  let result = null;
+  let failure = null;
+  try {
+    result = await renderCloudTemplateInner(templateId, mediaFiles, {
+      ...options,
+      _registerCleanup: (workspaceId, assetId) => {
+        if (workspaceId) cleanupWorkspaceId = String(workspaceId);
+        if (assetId) cleanupIds.push(String(assetId));
+      },
+    });
+  } catch (error) {
+    failure = error;
+  }
+  let workspaceCleanup = { attempted: false, deleted: 0, error: null };
+  if (options.cleanupWorkspace !== false && cleanupWorkspaceId && cleanupIds.length) {
+    workspaceCleanup.attempted = true;
+    try {
+      await deleteWorkspaceAssets(options.session, cleanupWorkspaceId, cleanupIds, options);
+      workspaceCleanup.deleted = [...new Set(cleanupIds)].length;
+    } catch (error) {
+      workspaceCleanup.error = String(error?.message || error).slice(0, 300);
+    }
+  }
+  if (failure) throw failure;
+  return { ...result, workspaceCleanup, configSource: CONFIG.source };
+}
+
+async function renderCloudTemplateInner(templateId, mediaFiles, options = {}) {
   const session = options.session;
   if (!session) throw new CapcutError('Sesi wajib diisi untuk cloud render', { code: 'INVALID_INPUT' });
   if (!Array.isArray(mediaFiles) || mediaFiles.length === 0) {
@@ -1619,6 +2041,7 @@ export async function renderCloudTemplate(templateId, mediaFiles, options = {}) 
   }
   const output = options.output ?? path.join(os.tmpdir(), `capcut-cloud-${Date.now()}.mp4`);
   const { workspaceId, spaceId } = await getWorkspace(session);
+  options._registerCleanup?.(workspaceId, null);
   const { draft, zip } = await getTemplateDraft(templateId, { session });
   const entries = unzip(zip);
   const updated = JSON.parse(JSON.stringify(draft));
@@ -1641,6 +2064,7 @@ export async function renderCloudTemplate(templateId, mediaFiles, options = {}) 
     const md5 = crypto.createHash('md5').update(buffer).digest('hex');
     if (uploadedByMd5.has(md5)) continue;
     const asset = await uploadAsset(file, { session, workspaceId });
+    options._registerCleanup?.(workspaceId, asset.assetId);
     uploadedByMd5.set(md5, asset);
     uploads.push(asset);
   }
@@ -1669,6 +2093,7 @@ export async function renderCloudTemplate(templateId, mediaFiles, options = {}) 
         } finally {
           fs.rmSync(tempFile, { force: true });
         }
+        options._registerCleanup?.(workspaceId, asset.assetId);
         uploadedByMd5.set(md5, asset);
         uploads.push(asset);
       }
@@ -1755,17 +2180,27 @@ export async function renderCloudTemplate(templateId, mediaFiles, options = {}) 
   updated.id = crypto.randomUUID();
   const uid = options.uid ?? (await accountInfo(session)).userId;
   const saved = await saveDraft(updated, uploads, workspaceId, session, String(uid));
+  options._registerCleanup?.(workspaceId, saved.packageId);
   const canvas = updated.canvas_config ?? { width: 720, height: 1280 };
   const durationSec = Math.max(1, Math.round(updated.duration / 1e6));
-  const definition = options.definition ?? (canvas.height >= 1080 ? '1080p' : '720p');
+  const resolvedDefinition = resolveDefinition(options.definition, canvas.width, canvas.height);
+  if (!resolvedDefinition) {
+    throw new CapcutError(
+      `Definisi export ${options.definition} tidak tersedia. Pilihan: ${exportSettings(canvas.width, canvas.height).map((item) => item.label).join(', ')}`,
+      { code: 'INVALID_DEFINITION' }
+    );
+  }
+  const definition = resolvedDefinition.definition;
+  const exportWidth = Number(options.exportWidth) || resolvedDefinition.width || canvas.width;
+  const exportHeight = Number(options.exportHeight) || resolvedDefinition.height || canvas.height;
   const body = {
-    app_version: APPVR,
+    app_version: APPVR(),
     sdk_version: SDK_VERSION_RENDER,
     type: 0,
     region: options.region ?? 'DE',
-    app_id: Number(AID),
-    width: canvas.width,
-    height: canvas.height,
+    app_id: Number(AID()),
+    width: exportWidth,
+    height: exportHeight,
     fps: updated.fps ?? 30,
     format: 'mp4',
     quality: 1,
@@ -1779,7 +2214,7 @@ export async function renderCloudTemplate(templateId, mediaFiles, options = {}) 
     submit_id: `${Date.now()}_${Math.random()}`,
     extra: JSON.stringify({
       filmGeneratedBy: updated.id,
-      uploadSource: { owner: uid, platform: 'browser', systemVersion: 'node', appVersion: APPVR, createTime: Date.now() },
+      uploadSource: { owner: uid, platform: 'browser', systemVersion: 'node', appVersion: APPVR(), createTime: Date.now() },
       packageType: 0,
       packageTransferedFrom: 0,
       packageScriptInfo: {},
@@ -1788,7 +2223,7 @@ export async function renderCloudTemplate(templateId, mediaFiles, options = {}) 
       videoTypeList: '',
     }),
     is_unify_task: false,
-    custom_info: JSON.stringify({ user: { user_unique_id: String(uid), user_id: String(uid), user_is_login: true }, header: { app_id: Number(AID), app_version: APPVR, platform: 'web', language: 'en-US', region: options.region ?? 'DE' } }),
+    custom_info: JSON.stringify({ user: { user_unique_id: String(uid), user_id: String(uid), user_is_login: true }, header: { app_id: Number(AID()), app_version: APPVR(), platform: 'web', language: 'en-US', region: options.region ?? 'DE' } }),
     from_workspace_id: workspaceId,
     to_workspace_id: workspaceId,
     force_export: false,
@@ -1931,6 +2366,18 @@ export default {
   CapcutError,
   xor5hex,
   webSign,
+  parseConfigHtml,
+  scanBundle,
+  discoverCapcutConfig,
+  ensureLiveConfig,
+  getCurrentConfig,
+  normalizeDefinitions,
+  definitionFor,
+  exportSettings,
+  resolveDefinition,
+  getExportSettings,
+  parseCapcutSessionCookie,
+  deleteWorkspaceAssets,
   sendCode,
   register,
   login,

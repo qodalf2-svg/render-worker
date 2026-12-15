@@ -241,12 +241,15 @@ async function main() {
       session,
       uid: uid || undefined,
       output: outputPath,
+      definition: cfg.definition ?? null,
+      exportWidth: Number(cfg.exportWidth) || 0,
+      exportHeight: Number(cfg.exportHeight) || 0,
+      cleanupWorkspace: cfg.cleanupWorkspace !== false,
       fillFrame: cfg.fillFrame !== false,
       muxAudio: cfg.muxAudio !== false,
       removeWatermark: Boolean(cfg.removeWatermark),
       timeoutMs: Number(cfg.timeoutMs) || 12 * 60 * 1000,
     };
-    if (cfg.definition) opts.definition = cfg.definition;
     if (cfg.region) opts.region = cfg.region;
 
     const res = await capcut.renderCloudTemplate(templateId, absMedia, opts);
@@ -262,6 +265,8 @@ async function main() {
       audioMuxed: res.audioMuxed,
       audioClips: res.audioClips,
       watermarkRemoved: res.watermarkRemoved,
+      workspaceCleanup: res.workspaceCleanup ?? null,
+      configSource: res.configSource ?? null,
       autoCropped,
       size: fs.statSync(outputPath).size,
       elapsedMs: Date.now() - startedAt,
